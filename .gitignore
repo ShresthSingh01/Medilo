@@ -1,0 +1,50 @@
+# Environments & Secrets
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+ENV/
+*.key
+*.pem
+
+# Large Local AI Model Weights (excluded from GitHub >100MB limit)
+*.gguf
+*.bin
+*.safetensors
+
+# Byte-compiled / Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend build artifacts
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# IDE, Tooling & OS files
+.impeccable/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs and local databases
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+.session_store.db
+
+# User Uploads, Sample Reports & Temp generated files
+uploads/
+MedicalReport.pdf
+/static/audio/*
+!/static/audio/.keep
