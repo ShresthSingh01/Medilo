@@ -186,112 +186,126 @@ sequenceDiagram
 
 ```text
 Medilo/
-├── app.py                          # FastAPI JSON API server & background pipeline
+├── app.py                          # FastAPI API + unified static frontend server (:5055)
 ├── config.py                       # Environment variables, paths & rate-limit defaults
-├── start_medilo.bat                # One-click Windows launcher (backend + frontend)
-├── requirements.txt                # Python dependencies
+├── setup.ps1 / setup.sh            # Fast one-command setup scripts (Windows / macOS / Linux)
+├── start_medilo.bat / start.sh     # One-click unified launchers (Windows / macOS / Linux)
+├── requirements.txt                # Python dependencies (incl. RapidOCR & pydicom)
 ├── Procfile                        # Production Uvicorn command
-├── .env.example                    # Template for API keys & rate limits
+├── .env.example                    # Template for API keys, models & rate limits
 ├── qwen2.5-3b-instruct-q4_k_m.gguf # Local hybrid GGUF model (optional offline fallback)
 ├── assets/
 │   └── medilo-banner.svg           # Project banner & logo
 ├── knowledge_base/
 │   └── biomarkers.json             # Canonical clinical biomarker reference dictionary
+├── sample_test_reports/            # Ready-to-test digital PDF, scanned PDF, X-ray PNG & DICOM
 ├── utils/
-│   ├── ai_helper.py                # PageIndex, Gemini, local Qwen2.5-3B & OpenRouter orchestration
-│   ├── murf_helper.py              # Murf AI TTS synthesis + SQLite audio caching
+│   ├── ai_helper.py                # Gemini (httpx), local Qwen2.5-3B, OpenRouter & guardrails
+│   ├── auth_helper.py              # Local PBKDF2-HMAC-SHA256 auth & bearer tokens
+│   ├── imaging_helper.py           # DICOM (.dcm) conversion & non-diagnostic imaging analysis
+│   ├── murf_helper.py              # Murf AI GEN3 TTS synthesis + SQLite audio caching
 │   ├── pageindex_store.py          # PageIndex Cloud client wrapper & weighted KB lookup
-│   ├── pdf_reader.py               # Layout-aware PyMuPDF extraction + OCR fallback
+│   ├── pdf_reader.py               # Layout-aware PyMuPDF + Gemini Vision + RapidOCR fallback
 │   ├── rag_retriever.py            # Page- & table-aware chunked retriever + source citations
 │   ├── rate_limiter.py             # Thread-safe RPM/RPD API key rate limiter
-│   └── session_store.py            # SQLite persistence & response caching
-├── tests/                          # Pytest verification suite (RAG, API, PDF, AI verification)
+│   └── session_store.py            # SQLite user storage, history sheet & response cache
+├── tests/                          # Pytest verification suite (35 tests)
 └── frontend/
     ├── package.json
-    ├── vite.config.ts              # Serves :5185 and proxies /api/* to FastAPI on :5055
+    ├── dist/                       # Pre-built React bundle (served directly by FastAPI on :5055)
+    ├── vite.config.ts              # Dev server on :5185 (proxies /api/* to FastAPI on :5055)
     └── src/
-        ├── api/medilo.ts           # Typed FastAPI client
-        ├── components/             # BioAcousticStage (3D), BootPreloader, ShareCardModal, TiltMetricCard, VoiceWaveform
+        ├── api/medilo.ts           # Typed FastAPI client + auth token headers
+        ├── components/             # BioAcousticStage (3D), HistorySheet, ImagingScanPanel, ShareCardModal, TiltMetricCard
         ├── hooks/                  # useMurfAudio (Murf GEN3 + speechSynthesis fallback)
         ├── i18n/                   # Bilingual EN / HI UI translations
-        └── views/                  # UploadView, AnalyzingView, ReportView
+        └── views/                  # AuthView, UploadView, AnalyzingView, ReportView
 ```
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Quick Start (Install & Run on Any Device)
 
 ### Prerequisites
 
 - **Python 3.10+** (tested on Python 3.13)
-- **Node.js 18+** & **npm**
-- **API Keys** (stored in `.env`):
-  - `MURF_API_KEY` — for natural Murf AI voice synthesis
-  - `PAGEINDEX_API_KEY` — for PageIndex Tree RAG indexing
-  - `GEMINI_API_KEY` *(optional — automatically falls back to local `qwen2.5-3b-instruct-q4_k_m.gguf` if omitted)*
-  - `OPENROUTER_API_KEY` *(optional — secondary cloud fallback)*
+- **Node.js 18+** & **npm** *(only needed if `frontend/dist` is not pre-built or you want Vite dev mode)*
+- **Optional API Keys** (in `.env` — copied automatically from `.env.example` during setup):
+  - `GEMINI_API_KEY` — fast cloud analysis & Vision OCR *(falls back to local `qwen2.5-3b-instruct-q4_k_m.gguf` + RapidOCR if omitted)*
+  - `MURF_API_KEY` — natural Murf `GEN3` Indian voices (`en-IN-rohan` / `hi-IN-rahul`) *(falls back to browser speech if omitted)*
+  - `PAGEINDEX_API_KEY` — PageIndex Tree RAG for long PDFs
+  - `OPENROUTER_API_KEY` — secondary cloud fallback
 
-### Step 1: Set Up the Backend
+---
 
+### Option 1: Fast One-Command Setup & Launch (Recommended)
+
+#### Windows (PowerShell / CMD)
 ```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
+.\setup.ps1
+.\start_medilo.bat
 ```
+*(Or simply double-click **`start_medilo.bat`** — it runs `setup.ps1` automatically on first launch and opens `http://127.0.0.1:5055`.)*
 
-> **💡 Windows Tip:** If you don't have C++ build tools installed and want the prebuilt CPU wheel for `llama-cpp-python`:
-> ```powershell
-> pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu --only-binary :all:
-> ```
-
-### Step 2: Configure `.env`
-
-Copy `.env.example` to `.env` and add your keys:
-
-```env
-MURF_API_KEY=your_murf_api_key_here
-PAGEINDEX_API_KEY=your_pageindex_api_key_here
-GEMINI_API_KEY=your_gemini_api_key_here
-OPENROUTER_API_KEY=your_openrouter_api_key_here
-LOCAL_MODEL_PATH=qwen2.5-3b-instruct-q4_k_m.gguf
-
-# Safe API Key Rate Limits (Requests Per Minute / Requests Per Day)
-GEMINI_RPM=10
-GEMINI_RPD=200
-OPENROUTER_RPM=12
-OPENROUTER_RPD=200
-MURF_RPM=10
-MURF_RPD=150
-PAGEINDEX_RPM=10
-PAGEINDEX_RPD=150
+#### macOS / Linux
+```bash
+chmod +x setup.sh start.sh
+./setup.sh
+./start.sh
 ```
+Open **`http://127.0.0.1:5055`** in your browser. FastAPI serves both the built React 3D UI and `/api/*` from one server.
 
-### Step 3: Set Up the Frontend
+---
 
-```powershell
-cd frontend
-npm install
-```
+### Option 2: Manual Installation
 
-### Step 4: Run Medilo! 🎉
+1. **Create a virtual environment & install Python dependencies:**
+   ```powershell
+   # Windows
+   python -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+   ```bash
+   # macOS / Linux
+   python3 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   ```
+   > **💡 Tip:** If [`uv`](https://docs.astral.sh/uv/) is installed, `setup.ps1` / `setup.sh` uses `uv` automatically for ~10x faster installs.
 
-#### Option A: One-Click Launch (Windows)
-Double-click **`start_medilo.bat`** (or run `.\start_medilo.bat` from the project root). It automatically starts the FastAPI backend (`:5055`), starts the React Vite server (`:5185`), and opens `http://localhost:5185` in your browser.
+2. **Configure `.env`:**
+   ```powershell
+   copy .env.example .env   # (macOS/Linux: cp .env.example .env)
+   ```
+   Add your `GEMINI_API_KEY` and `MURF_API_KEY` to `.env` (leave optional keys as-is).
 
-#### Option B: Manual Launch (Two Terminals)
+3. **Build the frontend (only if `frontend/dist/index.html` is missing):**
+   ```powershell
+   cd frontend
+   npm install
+   npm run build
+   cd ..
+   ```
 
-**Terminal 1 — FastAPI Backend:**
-```powershell
-.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055 --reload
-```
+4. **Start the unified server:**
+   ```powershell
+   .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055
+   ```
+   Then open **`http://127.0.0.1:5055`**.
 
-**Terminal 2 — React Frontend:**
-```powershell
-cd frontend
-npm run dev
-```
+---
 
-Open **`http://localhost:5185`** to use Medilo, or visit **`http://127.0.0.1:5055/docs`** for interactive Swagger API docs.
+### Option 3: Developer Mode (Hot Reload)
+
+Run **`.\start_medilo.bat --dev`** (Windows) or start both servers manually:
+- **Backend:** `.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055 --reload`
+- **Frontend:** `cd frontend && npm run dev` → opens **`http://localhost:5185`**
+
+### Testing & Sample Reports
+- **Run full verification suite (35 tests):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m pytest tests/ -v
+  ```
+- **Try sample files:** Drag any file from `sample_test_reports/` (digital lab PDF, scanned lab PDF, radiology report PDF, chest X-ray PNG, or `.dcm` DICOM scan) into the upload box.
 
 ---
 
@@ -299,15 +313,21 @@ Open **`http://localhost:5185`** to use Medilo, or visit **`http://127.0.0.1:505
 
 | Method | Endpoint | What It Does |
 |---|---|---|
-| `GET` | `/` | Health check (`{"status": "ok", "service": "Medilo API"}`) |
-| `POST` | `/upload` | Upload a PDF (`file`, `language`) and start background analysis |
+| `GET` | `/` | Serves `frontend/dist/index.html` for browsers, or JSON health status for API clients |
+| `GET` | `/health` | Health check (`{"status": "ok", "service": "Medilo API"}`) |
+| `POST` | `/auth/register` | Create a local user account (`PBKDF2-HMAC-SHA256`) and issue bearer token |
+| `POST` | `/auth/login` | Sign in to a local user account |
+| `POST` | `/auth/logout` | Revoke active bearer token |
+| `GET` | `/auth/me` | Return current authenticated user |
+| `GET` | `/history` | List reports saved exclusively in the signed-in user's history sheet |
+| `POST` | `/upload` | Upload a PDF, PNG, JPG, WEBP, or DICOM (`.dcm`) file and start analysis |
 | `GET` | `/status/{report_id}` | Poll background processing stage & readiness |
-| `GET` | `/report/{report_id}` | Fetch structured report JSON, biomarker cards, and audio URL |
+| `GET` | `/report/{report_id}` | Fetch structured report/imaging JSON, cards, and audio URL |
 | `POST` | `/demo-report` | Seed a verified multi-page sample report for instant exploration |
-| `POST` | `/translate-report` | Translate an analyzed report between English and Hindi (`EN` / `HI`) |
+| `POST` | `/translate-report` | Translate an analyzed report or imaging findings between `EN` and `HI` |
 | `POST` | `/ask-followup` | Ask a follow-up question with grounded RAG + source `[Page N]` citations |
 | `POST` | `/generate-voice` | Synthesize speech via Murf `GEN3` (`en-IN-rohan` / `hi-IN-rahul`) |
-| `DELETE` | `/report/{report_id}` | Permanently delete a report session, cache entries, and uploaded PDF |
+| `DELETE` | `/report/{report_id}` | Permanently delete a report session, cache entries, and uploaded file |
 | `POST` | `/check-rate-limit` | Check per-report (10/min) and global (30/min) Q&A rate-limit budget |
 | `GET` | `/api-usage-stats` | Inspect API call counts, cache hits, and provider RPM/RPD status |
 | `POST` | `/api-reset-usage` | Reset usage counters, circuit breakers, and rate limits |
