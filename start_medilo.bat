@@ -3,33 +3,36 @@ setlocal
 cd /d "%~dp0"
 
 echo ============================================
-echo   Starting Medilo (FastAPI + React 3D UI)
+echo   Starting Medilo (Unified Fast Launcher)
 echo ============================================
 echo.
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [ERROR] Python virtual environment not found at .venv\Scripts\python.exe
-    echo Run: python -m venv .venv ^&^& .venv\Scripts\pip.exe install -r requirements.txt
-    pause
-    exit /b 1
+    echo [INFO] First-time setup detected. Running setup.ps1 ...
+    powershell -ExecutionPolicy Bypass -File "%~dp0setup.ps1"
+    if errorlevel 1 (
+        pause
+        exit /b 1
+    )
 )
 
-if not exist "frontend\node_modules" (
-    echo [INFO] Installing frontend dependencies...
-    pushd frontend
-    call npm install
-    popd
+if /I "%~1"=="--dev" (
+    echo [DEV] Launching FastAPI (:5055) + Vite (:5185)...
+    start "Medilo FastAPI Backend" cmd /k "cd /d "%~dp0" && .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055 --reload"
+    start "Medilo React Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
+    timeout /t 3 /nobreak >nul
+    start "" "http://localhost:5185"
+    exit /b 0
 )
 
-echo [1/2] Launching FastAPI Backend on http://127.0.0.1:5000 ...
-start "Medilo FastAPI Backend" cmd /k "cd /d "%~dp0" && .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5000 --reload"
-
-echo [2/2] Launching React Vite Frontend on http://localhost:5173 ...
-start "Medilo React Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
-
-timeout /t 3 /nobreak >nul
-start "" "http://localhost:5173"
-
-echo.
-echo Medilo is starting! Two terminal windows have been opened.
-echo Close those windows to stop the servers.
+if exist "frontend\dist\index.html" (
+    echo [INFO] Launching unified Medilo server on http://127.0.0.1:5055 ...
+    start "" cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:5055"
+    .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055
+) else (
+    echo [INFO] frontend\dist not built; starting dev servers...
+    start "Medilo FastAPI Backend" cmd /k "cd /d "%~dp0" && .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055 --reload"
+    start "Medilo React Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
+    timeout /t 3 /nobreak >nul
+    start "" "http://localhost:5185"
+)

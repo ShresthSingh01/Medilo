@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Language } from '../types/medilo';
+import { LANGUAGE_META, type Language } from '../types/medilo';
 
 interface UseMurfAudioReturn {
   isPlaying: boolean;
@@ -7,6 +7,7 @@ interface UseMurfAudioReturn {
   currentTime: number;
   duration: number;
   activeSourceId: string | null;
+  unlockAudio: () => void;
   playAudio: (
     audioUrl: string | null | undefined,
     sourceId: string,
@@ -18,17 +19,37 @@ interface UseMurfAudioReturn {
   seek: (time: number) => void;
 }
 
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
 export function useMurfAudio(): UseMurfAudioReturn {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const hasAudioSrcRef = useRef(false);
   const rafRef = useRef<number | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const dataArrayRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const speechActiveRef = useRef(false);
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speakTimerRef = useRef<number | null>(null);
+  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const lastSpeechRef = useRef<{ text: string; language: Language; sourceId: string } | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
+
+  // Keep speechSynthesis voice list warm across browsers
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const loadVoices = () => {
+      voicesRef.current = window.speechSynthesis.getVoices();
+    };
+    loadVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', loadVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', loadVoices);
+    };
+  }, []);
 
   const stopMeter = useCallback(() => {
     if (rafRef.current !== null) {
@@ -41,69 +62,151 @@ export function useMurfAudio(): UseMurfAudioReturn {
   const startMeter = useCallback(() => {
     stopMeter();
     const tick = (now: number) => {
-      if (analyserRef.current && dataArrayRef.current) {
-        analyserRef.current.getByteFrequencyData(dataArrayRef.current);
-        let sum = 0;
-        const len = Math.min(24, dataArrayRef.current.length);
-        for (let i = 0; i < len; i++) {
-          sum += dataArrayRef.current[i];
-        }
-        const normalized = Math.min(1, sum / (len * 180));
-        // If CORS zeroes out analyser, use smooth harmonic envelope
-        if (normalized > 0.01) {
-          setAudioLevel(normalized);
-        } else {
-          setAudioLevel(0.28 + Math.abs(Math.sin(now * 0.008)) * 0.45);
-        }
-      } else {
-        setAudioLevel(0.28 + Math.abs(Math.sin(now * 0.008)) * 0.45);
-      }
+      const level = 0.28 + Math.abs(Math.sin(now * 0.0085)) * 0.48;
+      setAudioLevel(level);
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
   }, [stopMeter]);
 
-  const stop = useCallback(() => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
+  const getOrCreateAudio = useCallback(() => {
+    if (typeof Audio === 'undefined') return null;
+    if (!audioRef.current) {
+      audioRef.current = new Audio();
     }
-    if ('speechSynthesis' in window) {
+    return audioRef.current;
+  }, []);
+
+  const unlockAudio = useCallback(() => {
+    const audio = getOrCreateAudio();
+    if (!audio || hasAudioSrcRef.current) return;
+    try {
+      audio.muted = true;
+      audio.src = SILENT_WAV_DATA_URI;
+      const p = audio.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (!hasAudioSrcRef.current) {
+            audio.pause();
+            audio.currentTime = 0;
+            audio.muted = false;
+          }
+        }).catch(() => {
+          audio.muted = false;
+        });
+      } else {
+        audio.muted = false;
+      }
+    } catch {
+      audio.muted = false;
+    }
+  }, [getOrCreateAudio]);
+
+  const stop = useCallback(() => {
+    if (speakTimerRef.current !== null) {
+      window.clearTimeout(speakTimerRef.current);
+      speakTimerRef.current = null;
+    }
+    if (audioRef.current) {
+      audioRef.current.onloadedmetadata = null;
+      audioRef.current.ontimeupdate = null;
+      audioRef.current.onplay = null;
+      audioRef.current.onpause = null;
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      hasAudioSrcRef.current = false;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+    utteranceRef.current = null;
+    speechActiveRef.current = false;
     stopMeter();
     setIsPlaying(false);
     setCurrentTime(0);
+    setDuration(0);
     setActiveSourceId(null);
   }, [stopMeter]);
 
   const speakWithBrowserFallback = useCallback(
     (text: string, language: Language, sourceId: string) => {
-      if (!('speechSynthesis' in window) || !text) {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text) {
         setIsPlaying(false);
         setActiveSourceId(null);
         return;
       }
+
+      if (speakTimerRef.current !== null) {
+        window.clearTimeout(speakTimerRef.current);
+        speakTimerRef.current = null;
+      }
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = language === 'hi' ? 'hi-IN' : 'en-IN';
-      utterance.rate = 0.94;
-      utterance.onstart = () => {
-        setIsPlaying(true);
+      speechActiveRef.current = true;
+      lastSpeechRef.current = { text, language, sourceId };
+
+      const targetLocale = LANGUAGE_META[language]?.speechLocale ?? 'en-IN';
+      const targetPrefix = targetLocale.split('-')[0].toLowerCase();
+
+      const pickVoice = () => {
+        const voices = voicesRef.current.length
+          ? voicesRef.current
+          : window.speechSynthesis.getVoices();
+        if (!voices.length) return null;
+        const preferredNames =
+          targetPrefix === 'hi'
+            ? ['google हिन्दी', 'hindi', 'hemant', 'kalpana', 'swara', 'madhur', 'rahul']
+            : ['google india', 'ravi', 'heera', 'neerja', 'prabhat', 'rohan', 'india'];
+        return (
+          voices.find(
+            (v) =>
+              v.lang.toLowerCase() === targetLocale.toLowerCase() &&
+              preferredNames.some((n) => v.name.toLowerCase().includes(n))
+          ) ||
+          voices.find((v) => v.lang.toLowerCase() === targetLocale.toLowerCase()) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith(`${targetPrefix}-`)) ||
+          voices.find((v) => v.lang.toLowerCase() === targetPrefix) ||
+          null
+        );
+      };
+
+      const startSpeaking = () => {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utteranceRef.current = utterance;
+        utterance.lang = targetLocale;
+        const matchedVoice = pickVoice();
+        if (matchedVoice) {
+          utterance.voice = matchedVoice;
+        }
+        utterance.rate = 0.92;
+        utterance.onstart = () => {
+          setIsPlaying(true);
+          setActiveSourceId(sourceId);
+          startMeter();
+        };
+        utterance.onend = () => {
+          utteranceRef.current = null;
+          speechActiveRef.current = false;
+          stopMeter();
+          setIsPlaying(false);
+          setActiveSourceId(null);
+        };
+        utterance.onerror = () => {
+          utteranceRef.current = null;
+          speechActiveRef.current = false;
+          stopMeter();
+          setIsPlaying(false);
+          setActiveSourceId(null);
+        };
         setActiveSourceId(sourceId);
+        setIsPlaying(true);
         startMeter();
+        window.speechSynthesis.speak(utterance);
       };
-      utterance.onend = () => {
-        stopMeter();
-        setIsPlaying(false);
-        setActiveSourceId(null);
-      };
-      utterance.onerror = () => {
-        stopMeter();
-        setIsPlaying(false);
-        setActiveSourceId(null);
-      };
-      window.speechSynthesis.speak(utterance);
+
+      // Delay slightly after cancel() to avoid Chrome/Edge dropping the utterance
+      speakTimerRef.current = window.setTimeout(startSpeaking, 60);
     },
     [startMeter, stopMeter]
   );
@@ -116,6 +219,9 @@ export function useMurfAudio(): UseMurfAudioReturn {
       language: Language = 'en'
     ) => {
       stop();
+      if (fallbackText) {
+        lastSpeechRef.current = { text: fallbackText, language, sourceId };
+      }
 
       if (!audioUrl) {
         if (fallbackText) {
@@ -124,27 +230,18 @@ export function useMurfAudio(): UseMurfAudioReturn {
         return;
       }
 
-      const audio = new Audio(audioUrl);
-      audio.crossOrigin = 'anonymous';
-      audioRef.current = audio;
-      setActiveSourceId(sourceId);
-
-      // Attach Web Audio Analyser when permitted
-      try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          const source = ctx.createMediaElementSource(audio);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 64;
-          source.connect(analyser);
-          analyser.connect(ctx.destination);
-          analyserRef.current = analyser;
-          dataArrayRef.current = new Uint8Array(analyser.frequencyBinCount);
+      const audio = getOrCreateAudio();
+      if (!audio) {
+        if (fallbackText) {
+          speakWithBrowserFallback(fallbackText, language, sourceId);
         }
-      } catch {
-        analyserRef.current = null;
+        return;
       }
+
+      audio.muted = false;
+      hasAudioSrcRef.current = true;
+      audio.src = audioUrl;
+      setActiveSourceId(sourceId);
 
       audio.onloadedmetadata = () => setDuration(audio.duration || 0);
       audio.ontimeupdate = () => setCurrentTime(audio.currentTime || 0);
@@ -163,6 +260,8 @@ export function useMurfAudio(): UseMurfAudioReturn {
         stopMeter();
       };
       audio.onerror = () => {
+        hasAudioSrcRef.current = false;
+        audio.removeAttribute('src');
         stopMeter();
         if (fallbackText) {
           speakWithBrowserFallback(fallbackText, language, sourceId);
@@ -173,25 +272,39 @@ export function useMurfAudio(): UseMurfAudioReturn {
       };
 
       audio.play().catch(() => {
+        hasAudioSrcRef.current = false;
+        audio.removeAttribute('src');
         if (fallbackText) {
           speakWithBrowserFallback(fallbackText, language, sourceId);
         }
       });
     },
-    [speakWithBrowserFallback, startMeter, stop, stopMeter]
+    [getOrCreateAudio, speakWithBrowserFallback, startMeter, stop, stopMeter]
   );
 
   const togglePlayPause = useCallback(() => {
-    if (!audioRef.current) return;
-    if (audioRef.current.paused) {
-      audioRef.current.play().catch(() => {});
-    } else {
-      audioRef.current.pause();
+    if (audioRef.current && hasAudioSrcRef.current) {
+      if (audioRef.current.paused) {
+        audioRef.current.play().catch(() => {});
+      } else {
+        audioRef.current.pause();
+      }
+      return;
     }
-  }, []);
+
+    if (speechActiveRef.current || isPlaying) {
+      stop();
+      return;
+    }
+
+    if (lastSpeechRef.current) {
+      const { text, language, sourceId } = lastSpeechRef.current;
+      speakWithBrowserFallback(text, language, sourceId);
+    }
+  }, [isPlaying, speakWithBrowserFallback, stop]);
 
   const seek = useCallback((time: number) => {
-    if (!audioRef.current) return;
+    if (!audioRef.current || !hasAudioSrcRef.current) return;
     audioRef.current.currentTime = time;
     setCurrentTime(time);
   }, []);
@@ -204,6 +317,7 @@ export function useMurfAudio(): UseMurfAudioReturn {
     currentTime,
     duration,
     activeSourceId,
+    unlockAudio,
     playAudio,
     togglePlayPause,
     stop,

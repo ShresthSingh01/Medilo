@@ -96,14 +96,14 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    subgraph UI["🖥️ Frontend — React 19 + Three.js (:5173)"]
+    subgraph UI["🖥️ Frontend — React 19 + Three.js (:5185)"]
         Upload["UploadView"]
         Analyzing["AnalyzingView (5-Stage Live Status)"]
         Report["ReportView (3D Core + Bento Cards + Q&A)"]
         Audio["useMurfAudio (Web Audio + Speech Fallback)"]
     end
 
-    subgraph API["⚡ Backend — FastAPI (:5000)"]
+    subgraph API["⚡ Backend — FastAPI (:5055)"]
         Routes["REST Endpoints + BackgroundTasks"]
         Limiter["Rate Limiter & Circuit Breaker"]
         KB["Biomarker KB (biomarkers.json)"]
@@ -161,7 +161,7 @@ sequenceDiagram
 
     User->>FE: Ask a follow-up question (text or mic)
     FE->>BE: POST /ask-followup
-    BE->>AI: Query PageIndex -> Gemini -> Local Qwen2.5-3B
+    BE->>AI: Chunked RAG (Gemini -> Local Qwen -> OpenRouter) <-> PageIndex Cloud
     BE->>TTS: Synthesize answer voice
     BE-->>FE: Grounded answer + audio URL
 ```
@@ -200,17 +200,20 @@ Medilo/
 ├── utils/
 │   ├── ai_helper.py                # PageIndex, Gemini, local Qwen2.5-3B & OpenRouter orchestration
 │   ├── murf_helper.py              # Murf AI TTS synthesis + SQLite audio caching
-│   ├── pageindex_store.py          # PageIndex Cloud client wrapper
-│   ├── pdf_reader.py               # PyMuPDF text extraction
+│   ├── pageindex_store.py          # PageIndex Cloud client wrapper & weighted KB lookup
+│   ├── pdf_reader.py               # Layout-aware PyMuPDF extraction + OCR fallback
+│   ├── rag_retriever.py            # Page- & table-aware chunked retriever + source citations
 │   ├── rate_limiter.py             # Thread-safe RPM/RPD API key rate limiter
 │   └── session_store.py            # SQLite persistence & response caching
+├── tests/                          # Pytest verification suite (RAG, API, PDF, AI verification)
 └── frontend/
     ├── package.json
-    ├── vite.config.ts              # Proxies /api/* requests to FastAPI on :5000
+    ├── vite.config.ts              # Serves :5185 and proxies /api/* to FastAPI on :5055
     └── src/
         ├── api/medilo.ts           # Typed FastAPI client
-        ├── components/             # BioAcousticStage (3D), ShareCardModal, TiltMetricCard, VoiceWaveform
-        ├── hooks/                  # useMurfAudio (Web Audio + speechSynthesis fallback)
+        ├── components/             # BioAcousticStage (3D), BootPreloader, ShareCardModal, TiltMetricCard, VoiceWaveform
+        ├── hooks/                  # useMurfAudio (Murf GEN3 + speechSynthesis fallback)
+        ├── i18n/                   # Bilingual EN / HI UI translations
         └── views/                  # UploadView, AnalyzingView, ReportView
 ```
 
@@ -273,13 +276,13 @@ npm install
 ### Step 4: Run Medilo! 🎉
 
 #### Option A: One-Click Launch (Windows)
-Double-click **`start_medilo.bat`** (or run `.\start_medilo.bat` from the project root). It automatically starts the FastAPI backend (`:5000`), starts the React Vite server (`:5173`), and opens `http://localhost:5173` in your browser.
+Double-click **`start_medilo.bat`** (or run `.\start_medilo.bat` from the project root). It automatically starts the FastAPI backend (`:5055`), starts the React Vite server (`:5185`), and opens `http://localhost:5185` in your browser.
 
 #### Option B: Manual Launch (Two Terminals)
 
 **Terminal 1 — FastAPI Backend:**
 ```powershell
-.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5000 --reload
+.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5055 --reload
 ```
 
 **Terminal 2 — React Frontend:**
@@ -288,7 +291,7 @@ cd frontend
 npm run dev
 ```
 
-Open **`http://localhost:5173`** to use Medilo, or visit **`http://127.0.0.1:5000/docs`** for interactive Swagger API docs.
+Open **`http://localhost:5185`** to use Medilo, or visit **`http://127.0.0.1:5055/docs`** for interactive Swagger API docs.
 
 ---
 
@@ -300,8 +303,11 @@ Open **`http://localhost:5173`** to use Medilo, or visit **`http://127.0.0.1:500
 | `POST` | `/upload` | Upload a PDF (`file`, `language`) and start background analysis |
 | `GET` | `/status/{report_id}` | Poll background processing stage & readiness |
 | `GET` | `/report/{report_id}` | Fetch structured report JSON, biomarker cards, and audio URL |
-| `POST` | `/ask-followup` | Ask a follow-up question with grounded RAG + Murf voice reply |
-| `POST` | `/generate-voice` | Synthesize speech for a biomarker card or text snippet |
+| `POST` | `/demo-report` | Seed a verified multi-page sample report for instant exploration |
+| `POST` | `/translate-report` | Translate an analyzed report between English and Hindi (`EN` / `HI`) |
+| `POST` | `/ask-followup` | Ask a follow-up question with grounded RAG + source `[Page N]` citations |
+| `POST` | `/generate-voice` | Synthesize speech via Murf `GEN3` (`en-IN-rohan` / `hi-IN-rahul`) |
+| `DELETE` | `/report/{report_id}` | Permanently delete a report session, cache entries, and uploaded PDF |
 | `POST` | `/check-rate-limit` | Check per-report (10/min) and global (30/min) Q&A rate-limit budget |
 | `GET` | `/api-usage-stats` | Inspect API call counts, cache hits, and provider RPM/RPD status |
 | `POST` | `/api-reset-usage` | Reset usage counters, circuit breakers, and rate limits |

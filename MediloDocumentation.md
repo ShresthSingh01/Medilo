@@ -15,22 +15,22 @@ The application follows a streamlined end-to-end event-driven architecture start
 3. **Information Extraction**: `PyMuPDF` parses the raw textual data from the document.
 4. **Cognitive Indexing**: The document file is submitted to the **PageIndex Cloud API**, which builds an intelligent tree structure of the clinical data.
 5. **AI Summarization & Structuring**: 
-   - A language model is tasked with generating a structured JSON output mapped to a senior-friendly schema (Narrative Summary, Clinical Metrics, Urgent Actions).
-   - This relies primarily on the PageIndex Document chat. If that fails or times out, it falls back to a custom Gemini/OpenRouter generation pipeline utilizing the raw text context.
+   - A language model generates a structured JSON output mapped to a senior-friendly schema (Narrative Summary, Clinical Metrics, Urgent Actions) using the extracted report text, followed by source verification against `[Page N]` snippets.
+   - Runs **Google Gemini** first, with automatic failover to the local **Qwen2.5-3B GGUF** model and **OpenRouter** backup models.
 6. **Voice Synthesis Execution**: The extracted narrative summary is passed to the **Murf AI** Text-To-Speech (TTS) SDK to generate an MP3 audio file with local region accents (e.g., `hi-IN-rahul` or `en-IN-rohan`).
 7. **Session Storage**: The entire context (JSON, extracted text, Document ID, Audio URL) is cached securely in a local SQLite database (`.session_store.db`).
 8. **Interactive Dashboard View**: The patient is seamlessly redirected to the dashboard view where dynamic metric cards and Murf AI-generated audio explain the results in plain English or Hindi.
-9. **Interactive Follow-up (Q&A)**: Users can ask questions about the report. The backend queries PageIndex first for an indexed answer, falls back to raw-text Gemini RAG, and finally relies on general medical knowledge if all context fails. 
+9. **Interactive Follow-up (Q&A)**: Users can ask questions about the report. In `hybrid` mode (default), the backend uses page-aware chunked retrieval + verified metrics + `biomarkers.json` over Gemini/Local Qwen/OpenRouter, automatically routing long/scanned reports or fallbacks to PageIndex Cloud (`RAG_PRIMARY_MODE=pageindex` makes PageIndex primary).
 
 ---
 
 ## 3. Core Techniques & Technical Features
 
 ### A. Multi-Layered RAG (Retrieval-Augmented Generation)
-Medilo doesn't rely on a single point of failure for reading medical reports. The Question-Answering (Q&A) pipeline uses a 3-level approach:
-- **Level 1 (PageIndex Tree RAG)**: Sends the query against the dynamically generated tree indexed via the `pageindex` SDK for pinpoint accuracy based heavily on reasoning.
-- **Level 2 (High-Fidelity Raw Text RAG)**: If Level 1 fails, the full raw text is injected directly into the Gemini/OpenRouter context window for an in-context synthesis.
-- **Level 3 (General Backend Knowledge)**: The system defaults to general medical AI knowledge with a strict system prompt emphasizing user safety ("Consult a doctor") if specific patient context drops.
+Medilo doesn't rely on a single point of failure for reading medical reports. The Question-Answering (Q&A) pipeline uses a configurable hybrid architecture (`RAG_PRIMARY_MODE=hybrid` by default, or `pageindex`):
+- **Page-Aware Chunked Retrieval (`utils/rag_retriever.py`)**: Splits multi-page reports by `[Page N]` markers, preserves table rows and Page 1 patient metadata, expands queries using `biomarkers.json` aliases, and selects the top-scoring chunks within the active model's context budget (Gemini → Local Qwen2.5-3B → OpenRouter), alongside verified dashboard metrics.
+- **PageIndex Tree RAG (`utils/pageindex_store.py`)**: Indexes the PDF asynchronously into a hierarchical tree via the `pageindex` SDK. Automatically used first for long (`>10,000` chars) or scanned/failed-OCR reports (or all reports when `RAG_PRIMARY_MODE=pageindex`), and as a Level 2 fallback.
+- **General Medical Knowledge Fallback (Level 3)**: Defaults to general medical AI knowledge with strict safety rules ("Consult a doctor") if no report context is available.
 
 ### B. Intelligent API Circuit Breaker
 Since Medilo coordinates multiple Generative AI models (Gemini Flash, Llama 3 on OpenRouter), it implements a custom Circuit Breaker pattern. If an AI endpoint times out or fails 3 consecutive times, it is temporarily locked out (Cooldown: 5 minutes). Traffic is flawlessly routed to the next available OpenRouter/Gemini backup model seamlessly.

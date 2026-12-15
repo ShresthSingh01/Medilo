@@ -1,38 +1,39 @@
 @import "tailwindcss";
 
 :root {
-  --bg-obsidian: #05080F;
-  --bg-elevated: #0B111E;
-  --surface-glass: rgba(12, 19, 34, 0.72);
-  --surface-border: rgba(148, 163, 184, 0.14);
-  --surface-border-hover: rgba(45, 212, 191, 0.42);
+  --p-bg: #eef0f3;
+  --p-surface: #e2e5ea;
+  --p-card: #ffffff;
+  --p-ink: #0b0c0e;
+  --p-muted: #5d6470;
+  --p-border: #d0d5dd;
+  --p-accent: #1f2de6;
+  --p-accent-ink: #ffffff;
+  --p-inv-bg: #0b0c0e;
+  --p-inv-surface: #17181a;
+  --p-inv-ink: #eef0f3;
 
-  --text-primary: #F8FAFC;
-  --text-secondary: #94A3B8;
-  --text-muted: #64748B;
+  --status-green: #059669;
+  --status-amber: #d97706;
+  --status-red: #dc2626;
 
-  --accent-teal: #2DD4BF;
-  --accent-cyan: #22D3EE;
-  --alert-amber: #F59E0B;
-  --alert-coral: #FB7185;
-  --status-green: #34D399;
-
-  --font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
-  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --font-display: "Host Grotesk", system-ui, sans-serif;
+  --font-sans: "Host Grotesk", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: var(--bg-obsidian);
-    color: var(--text-primary);
-    color-scheme: dark;
+    background-color: var(--p-bg);
+    color: var(--p-ink);
+    color-scheme: light;
   }
 
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
-    letter-spacing: -0.025em;
+    font-weight: 500;
+    letter-spacing: -0.035em;
   }
 
   code, pre, .font-mono {
@@ -41,12 +42,12 @@
   }
 
   ::selection {
-    background-color: rgba(45, 212, 191, 0.3);
-    color: #F8FAFC;
+    background-color: rgba(31, 45, 230, 0.16);
+    color: #0b0c0e;
   }
 
   :focus-visible {
-    outline: 2px solid var(--accent-teal);
+    outline: 2px solid var(--p-accent);
     outline-offset: 3px;
   }
 }
@@ -57,38 +58,43 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: var(--bg-obsidian);
+  background: var(--p-bg);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: #c0c6d0;
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(45, 212, 191, 0.45);
+  background: var(--p-accent);
 }
 
+/* Crisp Zero-Blur Precision Instrument Surfaces */
 .observatory-card {
-  background: var(--surface-glass);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid var(--surface-border);
-  box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.72);
-  transition: border-color 220ms ease, box-shadow 220ms ease;
+  background: var(--p-card);
+  border: 1px solid var(--p-border);
+  box-shadow:
+    0 1px 2px rgba(11, 12, 14, 0.04),
+    0 14px 32px -18px rgba(11, 12, 14, 0.14);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, box-shadow 200ms ease;
 }
 
 .observatory-card:hover {
-  border-color: var(--surface-border-hover);
+  transform: translateY(-2px);
+  border-color: rgba(31, 45, 230, 0.42);
+  box-shadow:
+    0 4px 10px rgba(11, 12, 14, 0.06),
+    0 22px 44px -18px rgba(31, 45, 230, 0.14);
 }
 
 .observatory-grid {
+  background-color: #eef0f3;
   background-image:
-    radial-gradient(circle at 80% 20%, rgba(45, 212, 191, 0.08) 0%, transparent 45%),
-    radial-gradient(circle at 15% 85%, rgba(34, 211, 238, 0.06) 0%, transparent 45%),
-    linear-gradient(to right, rgba(148, 163, 184, 0.03) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+    radial-gradient(ellipse 65% 50% at 75% 20%, rgba(31, 45, 230, 0.05) 0%, transparent 70%),
+    linear-gradient(to right, rgba(11, 12, 14, 0.025) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(11, 12, 14, 0.025) 1px, transparent 1px);
+  background-size: 100% 100%, 64px 64px, 64px 64px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -101,8 +107,8 @@
 
 @media print {
   body {
-    background: #FFFFFF !important;
-    color: #0F172A !important;
+    background: #ffffff !important;
+    color: #0b0c0e !important;
   }
   .no-print {
     display: none !important;

@@ -13,6 +13,7 @@ import time
 import traceback
 from dotenv import load_dotenv
 from utils.rate_limiter import acquire_api_slot
+from utils.rag_retriever import tokenize
 
 load_dotenv(override=True)
 
@@ -84,8 +85,8 @@ def index_report(pdf_path: str) -> str:
             
             time.sleep(1.5)
         
-        print(f"WARNING: PageIndex processing timed out for {doc_id}, proceeding with fallback.")
-        return doc_id
+        print(f"WARNING: PageIndex processing timed out for {doc_id}; skipping unready index.")
+        return ""
     except Exception as e:
         print(f"ERROR: PageIndex submission failed: {e}")
         traceback.print_exc()
@@ -149,43 +150,58 @@ def init_kb(kb_path: str) -> list:
 
 
 def lookup_kb(query: str, kb_data: list, n_results: int = 3) -> str:
-    """Simple keyword-based lookup in the biomarkers KB."""
+    """Weighted keyword + semantic-token lookup in the biomarkers KB."""
     if not kb_data or not query:
         return ""
-    
+
     query_lower = query.lower()
+    query_tokens = set(tokenize(query))
     scored = []
+
     for b in kb_data:
-        score = 0
+        score = 0.0
         marker = (b.get("marker") or "").lower()
-        aliases = [a.lower() for a in b.get("aliases", [])]
-        
+        aliases = [a.lower() for a in b.get("aliases", []) if a]
+        category = (b.get("category") or "").lower().replace("_", " ")
+
         if marker and marker in query_lower:
-            score += 10
+            score += 12.0
         for alias in aliases:
             if alias in query_lower:
-                score += 5
-        
-        # Category match
-        category = (b.get("category") or "").lower()
+                score += 7.0
         if category and category in query_lower:
-            score += 2
-            
+            score += 3.0
+
+        if query_tokens:
+            emb_tokens = set(tokenize(b.get("embedding_text", "")))
+            plain_tokens = set(tokenize(b.get("plain_english", "")))
+            cat_tokens = set(tokenize(category))
+
+            score += 3.0 * len(query_tokens & emb_tokens)
+            score += 2.0 * len(query_tokens & cat_tokens)
+            score += 1.5 * len(query_tokens & plain_tokens)
+
         if score > 0:
             scored.append((score, b))
-    
+
     scored.sort(key=lambda x: -x[0])
     top = scored[:n_results]
-    
+
     if not top:
         return ""
-    
+
     parts = ["[BACKGROUND MEDICAL KNOWLEDGE]"]
     for _, b in top:
-        entry = f"Marker: {b.get('marker')} ({b.get('category')})\n"
-        entry += f"Normal: {b.get('normal_range')}\n"
-        entry += f"Explanation: {b.get('plain_english')}\n"
-        entry += f"Senior Tip: {b.get('senior_tip')}"
-        parts.append(entry)
-    
+        lines = [
+            f"Marker: {b.get('marker')} ({b.get('category')})",
+            f"Normal: {b.get('normal_range')}",
+        ]
+        if b.get("borderline"):
+            lines.append(f"Borderline: {b.get('borderline')}")
+        if b.get("abnormal"):
+            lines.append(f"Abnormal: {b.get('abnormal')}")
+        lines.append(f"Explanation: {b.get('plain_english')}")
+        lines.append(f"Senior Tip: {b.get('senior_tip')}")
+        parts.append("\n".join(lines))
+
     return "\n".join(parts)

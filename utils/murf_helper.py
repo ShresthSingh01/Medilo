@@ -1,23 +1,52 @@
 import logging
 import hashlib
+import re
 from murf import Murf
 from config import Config
 from utils.rate_limiter import acquire_api_slot
 
 logger = logging.getLogger("Medilo.Murf")
 
-def _clean_text_for_tts(text):
-    """Clean text for TTS processing."""
+def _clean_text_for_tts(text, language='en'):
+    """Clean text for natural doctor-style TTS pronunciation in English and Hindi."""
     clean_text = text.replace("[ATTENTION NEEDED]", "Attention needed.")
     clean_text = clean_text.replace("[ध्यान दें]", "ध्यान दें.")
-    # Remove markdown/formatting artifacts
     clean_text = clean_text.replace("**", "").replace("*", "")
-    clean_text = clean_text.replace("#", "").strip()
-    return clean_text
+    clean_text = clean_text.replace("#", "")
 
-def _get_text_hash(text: str) -> str:
-    """Generate hash for text to use as cache key."""
-    return hashlib.md5(text.encode('utf-8')).hexdigest()[:16]
+    if language == 'hi':
+        clean_text = re.sub(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)", r"\1 से \2", clean_text)
+        clean_text = re.sub(r"<\s*(\d+(?:\.\d+)?)", r"\1 से कम", clean_text)
+        clean_text = re.sub(r">\s*(\d+(?:\.\d+)?)", r"\1 से अधिक", clean_text)
+        clean_text = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 प्रतिशत", clean_text)
+        clean_text = re.sub(r"\blakhs?\s*/\s*cu\.?\s*mm\b", "लाख प्रति क्यूबिक मिलीमीटर", clean_text, flags=re.IGNORECASE)
+        clean_text = (
+            clean_text.replace("mg/dL", " मिलीग्राम प्रति डेसीलीटर ")
+            .replace("g/dL", " ग्राम प्रति डेसीलीटर ")
+            .replace("mIU/L", " मिली इंटरनेशनल यूनिट ")
+            .replace("ng/mL", " नैनोग्राम प्रति मिलीलीटर ")
+            .replace("U/L", " यूनिट प्रति लीटर ")
+        )
+    else:
+        clean_text = re.sub(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)", r"\1 to \2", clean_text)
+        clean_text = re.sub(r"<\s*(\d+(?:\.\d+)?)", r"under \1", clean_text)
+        clean_text = re.sub(r">\s*(\d+(?:\.\d+)?)", r"above \1", clean_text)
+        clean_text = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", clean_text)
+        clean_text = re.sub(r"\blakhs?\s*/\s*cu\.?\s*mm\b", "lakhs per cubic millimeter", clean_text, flags=re.IGNORECASE)
+        clean_text = (
+            clean_text.replace("mg/dL", " milligrams per deciliter ")
+            .replace("g/dL", " grams per deciliter ")
+            .replace("mIU/L", " milli-international units per liter ")
+            .replace("ng/mL", " nanograms per milliliter ")
+            .replace("U/L", " units per liter ")
+        )
+
+    return " ".join(clean_text.split()).strip()
+
+def _get_text_hash(text: str, language: str = "en", voice_id: str = "") -> str:
+    """Generate language-, voice-, and model-scoped hash for text cache key."""
+    payload = f"{Config.MURF_MODEL_VERSION}:{language}:{voice_id}:{text}"
+    return hashlib.md5(payload.encode('utf-8')).hexdigest()[:16]
 
 def generate_voice_audio(text, language='en'):
     """
@@ -37,8 +66,12 @@ def generate_voice_audio(text, language='en'):
             "skipReason": f"text_too_short ({len(text)} < {Config.MIN_TTS_LENGTH})"
         }
     
-    # Check audio cache first
-    text_hash = _get_text_hash(text)
+    lang_meta = Config.LANGUAGE_CONFIG.get(language, Config.LANGUAGE_CONFIG["en"])
+    voice_id = lang_meta.get("murf_voice", "")
+    locale = lang_meta.get("speech_locale", "en-IN")
+
+    # Check audio cache first (scoped by language & voice_id)
+    text_hash = _get_text_hash(text, language=language, voice_id=voice_id)
     try:
         from utils.session_store import get_cached_audio, cache_audio
         cached_url = get_cached_audio(text_hash)
@@ -68,21 +101,26 @@ def generate_voice_audio(text, language='en'):
             "skipped": False,
         }
 
+    if not voice_id:
+        return {
+            "audioUrl": None,
+            "cached": False,
+            "skipped": True,
+            "skipReason": f"browser_tts_locale ({locale})",
+        }
+
     try:
         client = Murf(api_key=Config.MURF_API_KEY)
-        clean_text = _clean_text_for_tts(text)
+        clean_text = _clean_text_for_tts(text, language=language)
 
-        voice_id = "hi-IN-rahul" if language == 'hi' else "en-IN-rohan"
-        locale = "hi-IN" if language == 'hi' else "en-IN"
-
-        logger.info(f"Calling Murf AI for TTS (Voice: {voice_id})")
+        logger.info(f"Calling Murf AI for TTS (Voice: {voice_id}, Locale: {locale}, Model: {Config.MURF_MODEL_VERSION})")
         response = client.text_to_speech.generate(
             text=clean_text,
             voice_id=voice_id,
             locale=locale,
-            model_version="GEN2",
+            model_version=Config.MURF_MODEL_VERSION,
             format="MP3",
-            rate=10,
+            rate=0,
             pitch=0,
             sample_rate=24000
         )

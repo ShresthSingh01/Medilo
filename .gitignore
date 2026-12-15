@@ -29,6 +29,7 @@ dist-ssr/
 
 # IDE, Tooling & OS files
 .impeccable/
+.taste-skill/
 .vscode/
 .idea/
 .DS_Store

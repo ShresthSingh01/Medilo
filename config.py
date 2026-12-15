@@ -28,15 +28,71 @@ class Config:
     LOCAL_MODEL_N_CTX = int(os.getenv("LOCAL_MODEL_N_CTX", "4096"))
     
     # App Settings
-    ALLOWED_EXTENSIONS = {'pdf'}
+    ALLOWED_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg', 'webp', 'dcm'}
     MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB limit
+    ALLOWED_ORIGINS = [
+        o.strip()
+        for o in os.getenv(
+            "ALLOWED_ORIGINS",
+            "http://localhost:5185,http://127.0.0.1:5185,http://localhost:5173,http://127.0.0.1:5173",
+        ).split(",")
+        if o.strip()
+    ]
+    KEEP_UPLOADS = os.getenv("KEEP_UPLOADS", "false").lower() == "true"
+
+    # Centralized Language & Voice Mapping
+    LANGUAGE_CONFIG = {
+        "en": {
+            "name": "English",
+            "speech_locale": "en-IN",
+            "murf_voice": os.getenv("MURF_VOICE_EN", "en-IN-rohan"),
+            "prompt_rule": "Write all human-readable values in simple, clear English.",
+        },
+        "hi": {
+            "name": "Hindi",
+            "speech_locale": "hi-IN",
+            "murf_voice": os.getenv("MURF_VOICE_HI", "hi-IN-rahul"),
+            "prompt_rule": (
+                "CRITICAL LANGUAGE RULE: Write ALL human-readable values (narrative_summary, "
+                "clinical_metrics[].description, urgent_action.title, urgent_action.description, "
+                "ai_insight, key_focus) in natural, simple Hindi using Devanagari script (हिंदी). "
+                "Keep ONLY the JSON keys, patient_info values, value_badge units, and status ('red'|'orange'|'green') in English."
+            ),
+        },
+        "ta": {
+            "name": "Tamil",
+            "speech_locale": "ta-IN",
+            "murf_voice": os.getenv("MURF_VOICE_TA", ""),
+            "prompt_rule": (
+                "CRITICAL LANGUAGE RULE: Write ALL human-readable values (narrative_summary, "
+                "clinical_metrics[].description, urgent_action.title, urgent_action.description, "
+                "ai_insight, key_focus) in natural, simple Tamil using Tamil script (தமிழ்). "
+                "Keep ONLY the JSON keys, patient_info values, value_badge units, and status ('red'|'orange'|'green') in English."
+            ),
+        },
+        "mr": {
+            "name": "Marathi",
+            "speech_locale": "mr-IN",
+            "murf_voice": os.getenv("MURF_VOICE_MR", ""),
+            "prompt_rule": (
+                "CRITICAL LANGUAGE RULE: Write ALL human-readable values (narrative_summary, "
+                "clinical_metrics[].description, urgent_action.title, urgent_action.description, "
+                "ai_insight, key_focus) in natural, simple Marathi using Devanagari script (मराठी). "
+                "Keep ONLY the JSON keys, patient_info values, value_badge units, and status ('red'|'orange'|'green') in English."
+            ),
+        },
+    }
     
     # AI Config
+    RAG_PRIMARY_MODE = os.getenv("RAG_PRIMARY_MODE", "hybrid").strip().lower()
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest").strip()
+    GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-flash-latest").strip()
     OPENROUTER_SUMMARY_MODELS = [m.strip() for m in os.getenv("OPENROUTER_SUMMARY_MODELS", "google/gemini-2.0-flash-lite:free,google/gemini-2.0-flash:free,openrouter/auto").split(",")]
     OPENROUTER_FOLLOWUP_MODELS = [m.strip() for m in os.getenv("OPENROUTER_FOLLOWUP_MODELS", "google/gemini-2.0-flash-lite:free,meta-llama/llama-3.1-8b-instruct:free,openrouter/auto").split(",")]
     
     # TTS Config
-    MIN_TTS_LENGTH = 50
+    MURF_MODEL_VERSION = os.getenv("MURF_MODEL_VERSION", "GEN3").strip() or "GEN3"
+    MIN_TTS_LENGTH = int(os.getenv("MIN_TTS_LENGTH", "12"))
     CACHE_TTL_DAYS = 7
 
     # Safe API Key Rate Limits (Requests Per Minute / Requests Per Day)
@@ -44,8 +100,8 @@ class Config:
     GEMINI_RPD = int(os.getenv("GEMINI_RPD", "200"))
     OPENROUTER_RPM = int(os.getenv("OPENROUTER_RPM", "12"))
     OPENROUTER_RPD = int(os.getenv("OPENROUTER_RPD", "200"))
-    MURF_RPM = int(os.getenv("MURF_RPM", "10"))
-    MURF_RPD = int(os.getenv("MURF_RPD", "150"))
+    MURF_RPM = int(os.getenv("MURF_RPM", "30"))
+    MURF_RPD = int(os.getenv("MURF_RPD", "300"))
     PAGEINDEX_RPM = int(os.getenv("PAGEINDEX_RPM", "10"))
     PAGEINDEX_RPD = int(os.getenv("PAGEINDEX_RPD", "150"))
 

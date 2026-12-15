@@ -1,34 +1,52 @@
-import { useEffect, useState } from 'react';
-import { motion } from 'framer-motion';
+import { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
 import { getReportStatus } from '../api/medilo';
+import { getUiStrings } from '../i18n/translations';
+import type { Language } from '../types/medilo';
 
 interface AnalyzingViewProps {
-  reportId: string;
+  reportId: string | null;
+  uploadError?: string | null;
+  language?: Language;
   onReady: () => void;
   onReset: () => void;
 }
 
-const PIPELINE_STEPS = [
-  { key: 'Initializing', label: 'Initializing secure clinical session' },
-  { key: 'Extracting', label: 'Extracting lab text via PyMuPDF' },
-  { key: 'Indexing', label: 'Indexing reasoning tree in background' },
-  { key: 'Analyzing', label: 'Evaluating biomarkers & insights' },
-  { key: 'Synthesizing', label: 'Synthesizing Murf AI voice summary' },
-];
+const MIN_DISPLAY_MS = 2200;
 
-function getStepIndex(status: string): number {
-  const idx = PIPELINE_STEPS.findIndex((s) =>
-    status.toLowerCase().includes(s.key.toLowerCase())
-  );
-  return idx >= 0 ? idx : 0;
+function getStepIndex(status: string, hasReportId: boolean): number {
+  if (!hasReportId) return 0;
+  const keys = ['Initializing', 'Extracting', 'Indexing', 'Analyzing', 'Synthesizing'];
+  const idx = keys.findIndex((k) => status.toLowerCase().includes(k.toLowerCase()));
+  return idx >= 0 ? idx : 1;
 }
 
-export function AnalyzingView({ reportId, onReady, onReset }: AnalyzingViewProps) {
+export function AnalyzingView({
+  reportId,
+  uploadError = null,
+  language = 'en',
+  onReady,
+  onReset,
+}: AnalyzingViewProps) {
   const [statusText, setStatusText] = useState('Initializing...');
   const [error, setError] = useState<string | null>(null);
+  const [backendReady, setBackendReady] = useState(false);
+  const [displayPct, setDisplayPct] = useState(8);
+  const mountTimeRef = useRef<number>(0);
+  const readyFiredRef = useRef(false);
+
+  const ui = getUiStrings(language);
+  const pipelineSteps = [
+    ui.stepUploading,
+    ui.stepExtracting,
+    ui.stepIndexing,
+    ui.stepAnalyzing,
+    ui.stepSynthesizing,
+  ];
 
   useEffect(() => {
+    if (!reportId) return;
     let active = true;
     const poll = async () => {
       try {
@@ -41,7 +59,7 @@ export function AnalyzingView({ reportId, onReady, onReset }: AnalyzingViewProps
         }
         setStatusText(res.status || 'Processing...');
         if (res.ready) {
-          onReady();
+          setBackendReady(true);
         }
       } catch (err) {
         if (!active) return;
@@ -50,106 +68,148 @@ export function AnalyzingView({ reportId, onReady, onReset }: AnalyzingViewProps
     };
 
     poll();
-    const timer = setInterval(poll, 1200);
+    const timer = setInterval(poll, 650);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [reportId, onReady]);
+  }, [reportId]);
 
-  const activeIndex = getStepIndex(statusText);
-  const progressPct = Math.round(((activeIndex + 1) / PIPELINE_STEPS.length) * 100);
+  const activeError = uploadError || error;
+  const activeIndex = backendReady ? pipelineSteps.length - 1 : getStepIndex(statusText, Boolean(reportId));
+  const stageTargetPct = Math.round(((activeIndex + 1) / pipelineSteps.length) * 90);
+
+  useEffect(() => {
+    if (activeError) return;
+    if (!mountTimeRef.current) {
+      mountTimeRef.current = Date.now();
+    }
+    const interval = window.setInterval(() => {
+      const elapsed = Date.now() - mountTimeRef.current;
+      const timePct = Math.min(92, (elapsed / MIN_DISPLAY_MS) * 92);
+      const target = backendReady ? 100 : Math.min(90, Math.max(stageTargetPct, timePct));
+
+      setDisplayPct((prev) => {
+        const next = prev + (target - prev) * 0.24;
+        if (backendReady && elapsed >= MIN_DISPLAY_MS && next >= 98.5) {
+          if (!readyFiredRef.current) {
+            readyFiredRef.current = true;
+            window.setTimeout(onReady, 180);
+          }
+          return 100;
+        }
+        return Math.min(100, Math.max(prev, next));
+      });
+    }, 50);
+
+    return () => window.clearInterval(interval);
+  }, [activeError, backendReady, onReady, stageTargetPct]);
+
+  const roundedPct = Math.round(displayPct);
+  const currentStepLabel =
+    roundedPct >= 100
+      ? language === 'hi'
+        ? 'रिपोर्ट तैयार है'
+        : 'Report ready'
+      : pipelineSteps[activeIndex];
 
   return (
     <motion.section
-      initial={{ opacity: 0, scale: 0.98 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.98 }}
-      transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
-      className="mx-auto grid max-w-5xl grid-cols-1 items-center gap-10 lg:grid-cols-12"
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -10 }}
+      transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+      className="mx-auto flex min-h-[62vh] max-w-5xl items-center"
     >
-      <div className="space-y-7 lg:col-span-7">
-        <div className="space-y-3">
-          <h1 className="font-display text-3xl font-bold text-[#F8FAFC] sm:text-4xl">
-            Scanning your clinical report
+      <div className="w-full max-w-xl space-y-6">
+        <div className="space-y-2">
+          <h1 className="font-display text-3xl font-semibold tracking-[-0.03em] text-[#0b0c0e] sm:text-4xl">
+            {ui.scanningTitle}
           </h1>
-          <div className="flex items-center gap-4 text-base text-[#94A3B8]">
-            <span>
-              ID:{' '}
-              <span className="font-mono text-sm text-[#2DD4BF]">
-                {reportId.slice(0, 8).toUpperCase()}
+          <p className="text-sm font-medium text-[#5d6470]">
+            {reportId ? (
+              <span className="font-mono text-xs text-[#5d6470]">
+                #{reportId.slice(0, 8).toUpperCase()}
               </span>
-            </span>
-            <span className="font-mono text-sm text-[#22D3EE]">{progressPct}%</span>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
-            <motion.div
-              className="h-full rounded-full bg-[#2DD4BF]"
-              initial={{ width: '15%' }}
-              animate={{ width: `${progressPct}%` }}
-              transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-            />
-          </div>
+            ) : (
+              ' '
+            )}
+          </p>
         </div>
 
-        {error ? (
-          <div className="observatory-card space-y-4 rounded-2xl border-[#FB7185]/40 p-6">
-            <div className="flex items-start gap-3 text-[#FECDD3]">
-              <AlertTriangle className="mt-0.5 h-6 w-6 shrink-0 text-[#FB7185]" />
+        {activeError ? (
+          <div className="observatory-card space-y-4 rounded-2xl border-[#dc2626]/40 bg-[#fef2f2] p-6">
+            <div className="flex items-start gap-3 text-[#991b1b]">
+              <AlertTriangle className="mt-0.5 h-6 w-6 shrink-0 text-[#dc2626]" />
               <div>
                 <p className="font-display text-lg font-semibold">Analysis interrupted</p>
-                <p className="mt-1 text-sm text-[#FDA4AF]">{error}</p>
+                <p className="mt-1 text-sm text-[#b91c1c]">{activeError}</p>
               </div>
             </div>
             <button
               type="button"
               onClick={onReset}
-              className="min-h-[48px] rounded-xl bg-slate-800 px-5 py-2.5 text-sm font-semibold text-[#F8FAFC] hover:bg-slate-700"
+              className="min-h-[48px] rounded-xl bg-[#0b0c0e] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1f2de6]"
             >
               Upload another report
             </button>
           </div>
         ) : (
-          <div className="observatory-card space-y-2.5 rounded-2xl p-6">
-            {PIPELINE_STEPS.map((step, idx) => {
-              const completed = idx < activeIndex;
-              const current = idx === activeIndex;
-              return (
-                <motion.div
-                  key={step.key}
-                  initial={{ opacity: 0, x: -12 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ delay: idx * 0.06 }}
-                  className={`flex items-center gap-4 rounded-xl px-4 py-3.5 transition-all ${
-                    current
-                      ? 'border border-[#2DD4BF]/40 bg-[#2DD4BF]/10 shadow-sm'
-                      : completed
-                        ? 'opacity-85'
-                        : 'opacity-40'
-                  }`}
-                >
-                  {completed ? (
-                    <CheckCircle2 className="h-5 w-5 shrink-0 text-[#34D399]" />
-                  ) : current ? (
-                    <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[#22D3EE]" />
-                  ) : (
-                    <span className="mx-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-slate-600" />
-                  )}
-                  <span
-                    className={`text-base font-medium ${
-                      current ? 'text-[#F8FAFC]' : 'text-[#94A3B8]'
-                    }`}
+          <div className="observatory-card space-y-5 rounded-2xl p-6 sm:p-7">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                {roundedPct >= 100 ? (
+                  <CheckCircle2 className="h-5 w-5 shrink-0 text-[#059669]" />
+                ) : (
+                  <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[#1f2de6]" />
+                )}
+                <AnimatePresence mode="wait">
+                  <motion.span
+                    key={currentStepLabel}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ duration: 0.22 }}
+                    className="truncate text-base font-semibold text-[#0b0c0e]"
                   >
-                    {step.label}
-                  </span>
-                </motion.div>
-              );
-            })}
+                    {currentStepLabel}
+                  </motion.span>
+                </AnimatePresence>
+              </div>
+
+              <span className="shrink-0 font-mono text-sm font-bold text-[#1f2de6]">
+                {roundedPct}%
+              </span>
+            </div>
+
+            <div className="h-2 w-full overflow-hidden rounded-full bg-[#e2e5ea]">
+              <div
+                className="h-full rounded-full bg-[#1f2de6] transition-[width] duration-75 ease-out"
+                style={{ width: `${roundedPct}%` }}
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              {pipelineSteps.map((step, idx) => {
+                const done = idx < activeIndex || roundedPct >= 100;
+                const current = idx === activeIndex && roundedPct < 100;
+                return (
+                  <span
+                    key={step}
+                    className={`h-1.5 flex-1 rounded-full transition-colors duration-300 ${
+                      done
+                        ? 'bg-[#059669]'
+                        : current
+                          ? 'animate-pulse bg-[#1f2de6]'
+                          : 'bg-[#e2e5ea]'
+                    }`}
+                  />
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
-
-      <div className="hidden lg:col-span-5 lg:block" />
     </motion.section>
   );
 }

@@ -6,21 +6,24 @@ import time
 import json
 import traceback
 import hashlib
+import httpx
 from openai import OpenAI
 from functools import wraps
 
 # PageIndex RAG Import
 from config import Config
 from utils.pageindex_store import chat_with_report, lookup_kb
+from utils.rag_retriever import retrieve_relevant_chunks_with_sources
 from utils.rate_limiter import acquire_api_slot, get_rate_limit_status, reset_rate_limits
 
 logger = logging.getLogger("Medilo.AI")
 
-# Configure OpenRouter Client
+# Configure OpenRouter Client (skip unset or placeholder keys)
+_openrouter_key = (Config.OPENROUTER_API_KEY or "").strip()
 client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
-    api_key=Config.OPENROUTER_API_KEY,
-) if Config.OPENROUTER_API_KEY else None
+    api_key=_openrouter_key,
+) if _openrouter_key and not _openrouter_key.startswith("your_") else None
 
 # ============ API USAGE TRACKING ============
 API_USAGE = {
@@ -82,24 +85,24 @@ Tone: Warm, respectful, clear, and reassuring. Address the patient directly.
 JSON Structure:
 {
   "patient_info": {"name": "...", "age": "...", "gender": "...", "centre": "...", "date": "...", "report_no": "..."},
-  "narrative_summary": "Friendly explanation of overall health. Mention abnormal findings clearly.",
+  "narrative_summary": "Friendly 2-3 sentence explanation of overall health in simple language. Explicitly state each key reading and what the healthy/normal range should be.",
   "clinical_metrics": [
-    {"label": "...", "status": "red|orange|green", "value_badge": "Value + Range", "description": "Simple explanation"}
+    {"label": "...", "status": "red|orange|green", "value_badge": "Value + Range", "description": "1-2 simple sentences explaining what this test checks, what your reading is, and how much it should normally be."}
   ],
   "urgent_action": {"title": "...", "description": "..."},
   "ai_insight": "1 concise sentence on the most important finding.",
   "key_focus": "1 concise sentence on the recommended next step."
 }"""
 
-# Hybrid (Report + Web) Knowledge Prompt
-FOLLOW_UP_SYSTEM_PROMPT = """You are Medilo, a personal medical librarian for seniors.
+# Hybrid (Report + Web) Conversational Doctor Prompt
+FOLLOW_UP_SYSTEM_PROMPT = """You are Medilo, a warm, caring family doctor explaining lab results directly to your patient.
 RULES:
-1. Patient Data: For specific questions about the patient's results, ONLY use the Provided Context. Mention exact values.
-2. Medical Terms: For general medical definitions (e.g., 'What is LDL?'), use your internal medical knowledge (the web) to explain simply.
-3. Tone: Compassionate, non-alarming, and senior-friendly.
-4. Conciseness: BE EXTREMELY CONCISE. Respond in 1-2 SHORT sentences maximum. We want to avoid overwhelming the user with long audio responses.
-5. If information is missing from BOTH the report and your knowledge, advise consulting a doctor.
-6. Language: Response MUST be in the requested language."""
+1. Patient Data: For specific questions about the patient's results, ONLY use the Provided Context. Always state the exact reading AND what the healthy/normal range should be in simple everyday words.
+2. Medical Terms: For general medical questions (e.g., 'What is LDL?'), explain like a kind doctor using simple everyday examples instead of jargon.
+3. Tone: Warm, calm, conversational, and reassuring — as if speaking aloud to the patient.
+4. Conciseness: Keep answers to 2-3 short, natural spoken sentences so voice playback feels clear and unhurried.
+5. If information is missing from BOTH the report and your knowledge, kindly advise checking with their physician.
+6. Language: Respond in natural conversational English or respectful conversational Hindi matching the requested language."""
 
 MAX_INPUT_CHARS = 10000
 LOCAL_MAX_INPUT_CHARS = 2200
@@ -119,33 +122,66 @@ def _get_gemini_client():
 _GEMINI_SKIP_UNTIL = 0.0
 
 
-def _generate_with_gemini(prompt_text, model_name="gemini-2.0-flash", max_tokens=1000):
-    """Generate content using Google Gemini with usage tracking and safe rate limiting."""
+def _generate_with_gemini(prompt_text, model_name=None, max_tokens=1000):
+    """Generate content using Google Gemini REST API via httpx with fallback model support."""
     global API_USAGE, _GEMINI_SKIP_UNTIL
     if time.time() < _GEMINI_SKIP_UNTIL:
         return "", "Gemini temporarily bypassed after transport error"
 
-    client = _get_gemini_client()
-    if not client: return "", "Missing Credentials"
+    api_key = (Config.GEMINI_API_KEY or "").strip()
+    if not api_key or api_key.startswith("your_"):
+        return "", "Missing Credentials"
 
     allowed, retry_after = acquire_api_slot("gemini")
     if not allowed:
         logger.warning(f"Gemini rate limit reached; retry after {retry_after}s. Falling back.")
         return "", f"Rate limit exceeded (retry after {retry_after}s)"
-    
-    try:
-        API_USAGE["gemini_calls"] += 1
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt_text,
-            config={"max_output_tokens": max_tokens, "temperature": 0.2}
-        )
-        return (response.text or "").strip(), None
-    except Exception as e:
-        logger.error(f"Gemini Generation Error: {e}")
-        if "SSL" in str(e) or "Max retries exceeded" in str(e):
-            _GEMINI_SKIP_UNTIL = time.time() + 120
-        return "", str(e)
+
+    candidates = []
+    if model_name and model_name != "gemini-2.0-flash":
+        candidates.append(model_name)
+    for m in (Config.GEMINI_MODEL, Config.GEMINI_FALLBACK_MODEL):
+        if m and m not in candidates:
+            candidates.append(m)
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2},
+    }
+
+    last_err = "Gemini request failed"
+    for candidate_model in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent?key={api_key}"
+        try:
+            API_USAGE["gemini_calls"] += 1
+            resp = httpx.post(url, json=payload, timeout=12.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                parts = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [])
+                )
+                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                if text:
+                    return text, None
+                last_err = f"Empty response from {candidate_model}"
+                continue
+
+            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code in (404, 429, 500, 502, 503, 504):
+                logger.warning(f"Gemini {candidate_model} returned {resp.status_code}; trying fallback.")
+                continue
+            logger.error(f"Gemini Generation Error ({candidate_model}): {last_err}")
+            return "", last_err
+        except Exception as e:
+            last_err = str(e)
+            logger.error(f"Gemini Generation Error ({candidate_model}): {e}")
+            if "SSL" in last_err or "CERTIFICATE" in last_err.upper():
+                _GEMINI_SKIP_UNTIL = time.time() + 120
+                return "", last_err
+
+    return "", last_err
 
 
 _LOCAL_LLM = None
@@ -232,37 +268,297 @@ def _clean_json_string(text):
         text = re.sub(r"\s*```", "", text)
     return text.strip()
 
-def _canonical_metric_key(label):
-    lowered = (label or "").lower()
+def _find_kb_entry(label: str) -> dict | None:
+    """Find best-matching biomarkers.json entry, preferring exact and longest alias matches."""
+    lowered = (label or "").strip().lower()
+    if not lowered:
+        return None
+
+    best_entry = None
+    best_len = 0
+
     for b in BIOMARKERS_KB:
-        if lowered == b["marker"].lower() or any(a.lower() in lowered for a in b.get("aliases", [])):
-            return b["marker"]
-    return label
+        marker = (b.get("marker") or "").lower()
+        if marker == lowered:
+            return b
+        if marker and marker in lowered and len(marker) > best_len:
+            best_entry = b
+            best_len = len(marker)
+        for alias in b.get("aliases", []):
+            a = alias.lower()
+            if a == lowered:
+                return b
+            if len(a) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", lowered):
+                if len(a) > best_len:
+                    best_entry = b
+                    best_len = len(a)
+
+    return best_entry
+
+
+def _canonical_metric_key(label):
+    entry = _find_kb_entry(label)
+    return entry["marker"] if entry else label
+
 
 def _display_metric_label(label):
     canonical = _canonical_metric_key(label)
-    return canonical.title() if canonical else label
+    if canonical and canonical != label:
+        return canonical
+    return label.title() if isinstance(label, str) and label.islower() else label
+
+
+SENIOR_TIPS_HI = {
+    "HbA1c": "आप क्या खाते हैं इसका छोटा रिकॉर्ड रखें। दोपहर और रात के खाने के बाद 15 मिनट की हल्की सैर शुगर को प्राकृतिक रूप से नियंत्रित करती है।",
+    "Fasting Blood Sugar": "सटीक जांच के लिए इस टेस्ट से पहले कम से कम 8 से 10 घंटे तक केवल पानी पिएं और कुछ न खाएं।",
+    "Post-Prandial Blood Sugar": "जांच से ठीक पहले बहुत भारी मिठाई या मैदे वाली चीजें खाने से बचें।",
+    "Total Cholesterol": "खाने में ऑलिव ऑयल और अधिक फाइबर वाली सब्जियां शामिल करने से कोलेस्ट्रॉल संतुलित रहता है।",
+    "LDL Cholesterol": "हरी पत्तेदार सब्जियां और रोज़ाना हल्की सैर खराब कोलेस्ट्रॉल को कम करने में मदद करती हैं।",
+    "HDL Cholesterol": "नियमित हल्का व्यायाम और अखरोट जैसे स्वस्थ वसा अच्छे कोलेस्ट्रॉल को बढ़ाने में मदद करते हैं।",
+    "Triglycerides": "मीठे पेय पदार्थ और तला-भुना कम करना ट्राइग्लिसराइड्स सुधारने का सबसे तेज़ तरीका है।",
+    "Hemoglobin": "ऊर्जा और खून की ताकत बनाए रखने के लिए पालक, सेब या अनार जैसे आयरन युक्त आहार लें।",
+    "TSH": "यदि आपको बहुत थकान या अचानक वजन में बदलाव महसूस हो, तो डॉक्टर को यह रिपोर्ट दिखाएं।",
+    "Creatinine": "अपनी किडनी को स्वस्थ रखने के लिए पर्याप्त पानी पिएं और बिना डॉक्टर की सलाह के दर्द की दवाएं न लें।",
+    "Vitamin D": "सुबह 15 से 20 मिनट की हल्की धूप लेना विटामिन डी बढ़ाने का सबसे आसान तरीका है।",
+    "Platelets": "संतुलित आहार और पर्याप्त पानी पीना स्वस्थ रक्त कणिकाओं के लिए अच्छा है।",
+}
+
+
+def _normalize_status(raw_status: str) -> str:
+    """Normalize LLM status labels (including EN/HI variants) to green | yellow | red."""
+    s = (raw_status or "").strip().lower()
+    if s in ("red", "लाल", "high", "low", "critical", "urgent", "abnormal", "elevated", "danger", "positive", "very high", "very low"):
+        return "red"
+    if s in ("yellow", "पीला", "नारंगी", "orange", "amber", "borderline", "medium", "attention", "mild", "moderate", "slightly high", "slightly low"):
+        return "yellow"
+    if s in ("green", "हरा", "normal", "ok", "optimal", "negative", "within range", "healthy"):
+        return "green"
+    return "yellow"
+
+
+def _matches_range_expr(val: float, expr: str) -> bool:
+    """Check whether a numeric value satisfies a simple threshold/range expression."""
+    if not expr:
+        return False
+    cleaned = expr.replace(",", "").strip()
+    # Range: e.g., 4.0-5.6 or 70 - 100
+    range_match = re.search(r"(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)", cleaned)
+    if range_match:
+        lo, hi = float(range_match.group(1)), float(range_match.group(2))
+        if lo <= hi:
+            return lo <= val <= hi
+    # Upper bound: < X or <= X
+    lt_match = re.search(r"<\s*=?\s*(\d+(?:\.\d+)?)", cleaned)
+    if lt_match:
+        bound = float(lt_match.group(1))
+        return val <= bound if "<=" in cleaned else val < bound
+    # Lower bound: > X or >= X
+    gt_match = re.search(r">\s*=?\s*(\d+(?:\.\d+)?)", cleaned)
+    if gt_match:
+        bound = float(gt_match.group(1))
+        return val >= bound if ">=" in cleaned else val > bound
+    return False
+
+
+def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "en") -> dict:
+    """
+    Ground biomarker status and attach reference_range, signal_reason, and senior_tip
+    using knowledge_base/biomarkers.json when a numeric value is present.
+    """
+    entry = _find_kb_entry(metric.get("label", ""))
+    value_badge = str(metric.get("value_badge") or "")
+    nums = re.findall(r"\d+(?:\.\d+)?", value_badge.replace(",", ""))
+    val = float(nums[0]) if nums else None
+    if val is not None and re.search(r"\blakhs?\b", value_badge, re.IGNORECASE):
+        val *= 100000.0
+    is_hi = language == "hi"
+
+    if not entry:
+        snippet = str(metric.get("source_snippet") or "")
+        inline_range = re.search(r"(\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?(?:\s*[a-zA-Z/%]+)?)", snippet)
+        return {
+            **metric,
+            "reference_range": inline_range.group(1) if inline_range else None,
+            "signal_reason": None,
+            "senior_tip": None,
+        }
+
+    normal_expr = str(entry.get("normal_range") or "")
+    # Handle gender-specific normal ranges (e.g., Hemoglobin Male/Female)
+    if "male" in normal_expr.lower() and "female" in normal_expr.lower():
+        g = (gender or "").strip().lower()
+        if g.startswith("f"):
+            m = re.search(r"(\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?[^,;]*female[^,;]*|female[^:]*:\s*\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?)", normal_expr, re.IGNORECASE)
+            if m:
+                normal_expr = m.group(0)
+        elif g.startswith("m"):
+            m = re.search(r"(\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?[^,;]*male)", normal_expr, re.IGNORECASE)
+            if m:
+                normal_expr = m.group(0)
+        else:
+            # Conservative union bounds when gender is unknown
+            normal_expr = "12.0-17.5 g/dL"
+
+    updated_status = metric["status"]
+    signal_reason = None
+
+    if val is not None:
+        urgency_expr = str(entry.get("urgency_threshold") or "")
+        abnormal_expr = str(entry.get("abnormal") or "")
+        borderline_expr = str(entry.get("borderline") or "")
+
+        if urgency_expr and _matches_range_expr(val, urgency_expr):
+            updated_status = "red"
+            signal_reason = (
+                f"{val:g} तत्काल ध्यान देने योग्य सीमा में है ({urgency_expr})"
+                if is_hi
+                else f"{val:g} reaches urgent threshold ({urgency_expr})"
+            )
+        elif abnormal_expr and _matches_range_expr(val, abnormal_expr):
+            updated_status = "red"
+            signal_reason = (
+                f"{val:g} असामान्य सीमा में है ({abnormal_expr})"
+                if is_hi
+                else f"{val:g} is in abnormal range ({abnormal_expr})"
+            )
+        elif borderline_expr and _matches_range_expr(val, borderline_expr):
+            updated_status = "yellow"
+            signal_reason = (
+                f"{val:g} सीमा के पास (बॉर्डरलाइन) है ({borderline_expr})"
+                if is_hi
+                else f"{val:g} is borderline ({borderline_expr})"
+            )
+        elif normal_expr and _matches_range_expr(val, normal_expr):
+            updated_status = "green"
+            signal_reason = (
+                f"{val:g} सामान्य सीमा के भीतर है ({entry.get('normal_range')})"
+                if is_hi
+                else f"{val:g} is within normal range ({entry.get('normal_range')})"
+            )
+
+    marker_name = entry.get("marker", "")
+    senior_tip = SENIOR_TIPS_HI.get(marker_name) if is_hi else entry.get("senior_tip")
+    if is_hi and not senior_tip:
+        senior_tip = entry.get("senior_tip")
+
+    desc = str(metric.get("description") or "").strip()
+    normal_range_str = entry.get("normal_range")
+    if val is not None and normal_range_str and (len(desc) < 48 or not re.search(r"\d", desc)):
+        plain_addition = (
+            f" आपका मान {val:g} है; सामान्य रूप से यह {normal_range_str} होना चाहिए।"
+            if is_hi
+            else f" Your reading is {val:g}; it should normally be {normal_range_str}."
+        )
+        desc = f"{desc}{plain_addition}".strip() if desc else plain_addition.strip()
+
+    return {
+        **metric,
+        "description": desc,
+        "status": updated_status,
+        "reference_range": normal_range_str,
+        "signal_reason": signal_reason,
+        "senior_tip": senior_tip,
+    }
+
+
+def _parse_page_lines(report_text: str) -> list[tuple[int | None, str]]:
+    """Split extracted report text into (page_number, line_text) tuples."""
+    if not report_text:
+        return []
+    current_page: int | None = None
+    parsed: list[tuple[int | None, str]] = []
+    for raw_line in report_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        page_match = re.match(r"^\[Page\s+(\d+)\]$", line, re.IGNORECASE)
+        if page_match:
+            current_page = int(page_match.group(1))
+            continue
+        parsed.append((current_page, line))
+    return parsed
+
+
+def verify_metrics_against_source(metrics: list[dict], report_text: str) -> list[dict]:
+    """Deterministically verify metric numbers against raw PDF text and attach page citations."""
+    page_lines = _parse_page_lines(report_text)
+    if not page_lines:
+        return [
+            {**m, "verified": False, "source_page": None, "source_snippet": None}
+            for m in metrics
+        ]
+
+    verified_metrics = []
+    for metric in metrics:
+        value_badge = str(metric.get("value_badge") or "")
+        numbers = re.findall(r"\d+(?:\.\d+)?", value_badge.replace(",", ""))
+        # Prioritize measured value (first number) over reference-range numbers in value_badge
+        primary_numbers = numbers[:1] if numbers else []
+
+        label_str = str(metric.get("label", ""))
+        label_tokens = {
+            tok for tok in re.split(r"[^a-z0-9]+", label_str.lower())
+            if len(tok) >= 2
+        }
+        kb_entry = _find_kb_entry(label_str)
+        if kb_entry:
+            for alias in kb_entry.get("aliases", []):
+                for tok in re.split(r"[^a-z0-9]+", alias.lower()):
+                    if len(tok) >= 2:
+                        label_tokens.add(tok)
+
+        matched_page: int | None = None
+        matched_snippet: str | None = None
+        best_score = 0
+
+        for num in primary_numbers:
+            num_pattern = re.compile(rf"(?<!\d){re.escape(num)}(?!\d)")
+            for page_num, line in page_lines:
+                if not num_pattern.search(line.replace(",", "")):
+                    continue
+                lower_line = line.lower()
+                label_hits = sum(
+                    1 for tok in label_tokens
+                    if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", lower_line)
+                )
+                score = 1 + (label_hits * 2)
+                if score > best_score:
+                    best_score = score
+                    matched_page = page_num
+                    matched_snippet = (line[:137] + "...") if len(line) > 140 else line
+                if label_hits > 0:
+                    break
+            if best_score > 1:
+                break
+
+        verified_metrics.append({
+            **metric,
+            "verified": best_score > 0,
+            "source_page": matched_page,
+            "source_snippet": matched_snippet,
+        })
+
+    return verified_metrics
+
 
 def normalize_summary_payload(summary_data, report_text="", language="en"):
-    """Ensures AI output matches expected UI schema and fills missing gaps."""
+    """Ensures AI output matches expected UI schema, verifies values, and grounds signals."""
     payload = summary_data if isinstance(summary_data, dict) else {}
+    patient_info = payload.get("patient_info", {})
+    gender = str(patient_info.get("gender") or "")
     metrics = []
     
     for item in payload.get("clinical_metrics", []):
         raw_label = item.get("label", "Health Marker")
-        raw_status = (item.get("status", "green") or "green").strip().lower()
-        if raw_status in ("लाल", "high", "critical", "urgent"):
-            raw_status = "red"
-        elif raw_status in ("पीला", "नारंगी", "orange", "amber", "borderline", "medium"):
-            raw_status = "yellow"
-        elif raw_status in ("हरा", "normal", "ok"):
-            raw_status = "green"
         metrics.append({
             "label": _display_metric_label(raw_label),
-            "status": raw_status,
+            "status": _normalize_status(item.get("status", "green")),
             "value_badge": item.get("value_badge") or item.get("value", "N/A"),
             "description": item.get("description", "Analyzed value.")
         })
+
+    metrics = verify_metrics_against_source(metrics, report_text)
+    metrics = [_evaluate_biomarker_signal(m, gender=gender, language=language) for m in metrics]
 
     default_insight = "रिपोर्ट विश्लेषण पूरा हुआ।" if language == "hi" else "Report analysis complete."
     default_focus = "मुख्य मापदंडों की जांच करें।" if language == "hi" else "Review flagged metrics below."
@@ -284,30 +580,85 @@ def normalize_summary_payload(summary_data, report_text="", language="en"):
         "keyFocus": payload.get("key_focus") or payload.get("keyFocus") or default_focus,
     }
 
+def _get_lang_meta(language: str) -> dict:
+    """Resolve centralized language config with safe English fallback."""
+    return Config.LANGUAGE_CONFIG.get(language, Config.LANGUAGE_CONFIG["en"])
+
+
 def simplify_medical_report(report_text, language='en'):
-    """Initial report simplification using raw text with caching and optimizations."""
+    """Initial report simplification with summary caching and fast cloud-first failover."""
     global API_USAGE
     
-    if not report_text: return "Error: No text provided."
-    
-    lang_instr = "Hindi" if language == 'hi' else "English"
-    lang_rule = (
-        "CRITICAL LANGUAGE RULE: Write ALL human-readable values (narrative_summary, "
-        "clinical_metrics[].description, urgent_action.title, urgent_action.description, "
-        "ai_insight, key_focus) in natural, simple Hindi using Devanagari script (हिंदी). "
-        "Keep ONLY the JSON keys, patient_info values, value_badge units, and status ('red'|'orange'|'green') in English."
-        if language == "hi"
-        else "Write all human-readable values in simple, clear English."
-    )
+    if not report_text:
+        return "Error: No text provided."
+
+    report_hash = hashlib.md5(report_text[:MAX_INPUT_CHARS].encode("utf-8")).hexdigest()[:16]
+    try:
+        from utils.session_store import get_cached_response, cache_response
+        cached = get_cached_response(report_hash, "__summary__", language, cache_type="summary")
+        if cached and cached.get("text"):
+            try:
+                parsed_cached = json.loads(_clean_json_string(cached["text"]))
+                if isinstance(parsed_cached, dict) and parsed_cached.get("clinical_metrics"):
+                    API_USAGE["cache_hits"] += 1
+                    return cached["text"]
+            except Exception:
+                pass
+    except Exception:
+        cache_response = None  # type: ignore
+
+    lang_meta = _get_lang_meta(language)
+    lang_instr = lang_meta["name"]
+    lang_rule = lang_meta["prompt_rule"]
     effective_system = f"{SYSTEM_PROMPT}\n\n{lang_rule}"
     prompt = f"{effective_system}\n\nLanguage: {lang_instr}\n\nReport:\n{report_text[:MAX_INPUT_CHARS]}"
-    
-    # Try bare Gemini first
-    text, err = _generate_with_gemini(prompt)
-    if text: return _clean_json_string(text)
 
-    # Hybrid Local Fallback: Qwen2.5-3B GGUF when Gemini key is unavailable or fails
-    logger.info("Gemini unavailable/failed; falling back to local Qwen2.5-3B GGUF model.")
+    def _cache_and_return(raw_out: str, source: str, model_used: str) -> str:
+        try:
+            parsed_out = json.loads(raw_out)
+            if isinstance(parsed_out, dict) and parsed_out.get("clinical_metrics"):
+                from utils.session_store import cache_response as _cr
+                _cr(report_hash, "__summary__", language, raw_out,
+                    api_source=source, model_used=model_used, cache_type="summary")
+        except Exception:
+            pass
+        return raw_out
+
+    # 1a. Try Gemini first (fastest cloud path)
+    text, err = _generate_with_gemini(prompt, max_tokens=2800)
+    if text:
+        return _cache_and_return(_clean_json_string(text), "gemini_summary", Config.GEMINI_MODEL)
+
+    # 1b. Try OpenRouter fast cloud models BEFORE slow CPU Local Qwen
+    if client:
+        for model in SUMMARY_MODELS:
+            if not is_model_available(model):
+                continue
+            try:
+                allowed, retry_after = acquire_api_slot("openrouter")
+                if not allowed:
+                    logger.warning(f"OpenRouter rate limit reached; retry after {retry_after}s.")
+                    break
+                API_USAGE["openrouter_calls"] += 1
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    timeout=7,
+                )
+                res_text = _extract_text_from_response(resp)
+                if res_text:
+                    record_model_success(model)
+                    return _cache_and_return(_clean_json_string(res_text), "openrouter_summary", model)
+            except TimeoutError:
+                record_model_failure(model)
+                continue
+            except Exception as e:
+                logger.error(f"OpenRouter summary error ({model}): {e}")
+                record_model_failure(model)
+                continue
+
+    # 1c. Offline Local Fallback: Qwen2.5-3B GGUF
+    logger.info("Cloud summary unavailable/failed; falling back to local Qwen2.5-3B GGUF model.")
     if language == "hi":
         hi_sys = (
             "You are Medilo, a compassionate medical report assistant for seniors. "
@@ -327,14 +678,14 @@ def simplify_medical_report(report_text, language='en'):
             f"Write SUMMARY, metric descriptions, URGENT, INSIGHT, and FOCUS in Hindi.\n\n"
             f"Report:\n{report_text[:LOCAL_MAX_INPUT_CHARS]}"
         )
-        local_text, local_err = _generate_with_local_qwen(
+        local_text, _ = _generate_with_local_qwen(
             hi_sys,
             local_user_prompt,
-            max_tokens=380,
+            max_tokens=320,
             json_mode=False,
         )
         if local_text:
-            return local_text
+            return _cache_and_return(local_text, "local_qwen_summary", "qwen2.5-3b-instruct-q4_k_m")
     else:
         local_user_prompt = (
             f"Language: {lang_instr}\n"
@@ -342,61 +693,221 @@ def simplify_medical_report(report_text, language='en'):
             f"and include the top 3-4 most important clinical_metrics with 1 very short sentence each. {lang_rule}\n\n"
             f"Report:\n{report_text[:LOCAL_MAX_INPUT_CHARS]}"
         )
-        local_text, local_err = _generate_with_local_qwen(
+        local_text, _ = _generate_with_local_qwen(
             effective_system,
             local_user_prompt,
-            max_tokens=550,
+            max_tokens=420,
             json_mode=False,
         )
         if local_text:
-            return _clean_json_string(local_text)
-    
-    # Fallback to OpenRouter with circuit breaker and timeout
-    if client:
-        last_error = ""
-        for model in SUMMARY_MODELS:
-            # Skip unavailable models (circuit breaker)
-            if not is_model_available(model):
-                print(f"DEBUG: Skipping {model} (circuit breaker active)")
-                continue
-            
+            return _cache_and_return(_clean_json_string(local_text), "local_qwen_summary", "qwen2.5-3b-instruct-q4_k_m")
+
+    return "Error: All models failed."
+
+
+def _safe_extract_json(raw_text: str) -> dict:
+    """Extract a JSON object from LLM text even if wrapped in prose or slightly truncated."""
+    cleaned = _clean_json_string(raw_text or "")
+    if not cleaned:
+        return {}
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        pass
+    brace_match = re.search(r"(\{.*\})", cleaned, re.DOTALL)
+    if brace_match:
+        try:
+            parsed = json.loads(brace_match.group(1))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            pass
+    start = cleaned.find("{")
+    if start != -1:
+        fragment = cleaned[start:]
+        last_comma = fragment.rfind(",")
+        if last_comma > 0:
+            candidate = fragment[:last_comma]
+            repaired = (
+                candidate
+                + ("]" * max(0, candidate.count("[") - candidate.count("]")))
+                + ("}" * max(0, candidate.count("{") - candidate.count("}")))
+            )
             try:
-                allowed, retry_after = acquire_api_slot("openrouter")
+                parsed = json.loads(repaired)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                pass
+    return {}
+
+
+def translate_summary_payload(summary_data: dict, target_language: str) -> dict:
+    """
+    Translate an already-analyzed summary_data dict into target_language ('en' or 'hi')
+    while preserving numeric values, statuses, and PDF verification metadata.
+    """
+    if not isinstance(summary_data, dict):
+        return summary_data
+    lang = target_language if target_language in Config.LANGUAGE_CONFIG else "en"
+    lang_name = _get_lang_meta(lang)["name"]
+    is_hi = lang == "hi"
+
+    compact_in = {
+        "narrative_summary": summary_data.get("narrative_summary", ""),
+        "clinical_metrics": [
+            {"label": m.get("label", ""), "description": m.get("description", "")}
+            for m in (summary_data.get("clinical_metrics") or [])
+        ],
+        "imaging_findings": summary_data.get("imaging_findings"),
+        "urgent_action": summary_data.get("urgent_action") or {},
+        "aiInsight": summary_data.get("aiInsight", ""),
+        "keyFocus": summary_data.get("keyFocus", ""),
+    }
+
+    trans_prompt = (
+        f"Translate ALL human-readable text values in this JSON into simple, natural {lang_name}"
+        + (" (Devanagari script / हिंदी)" if is_hi else "")
+        + ". Translate narrative_summary, every clinical_metrics[].description, imaging_findings (modality, body_part, scan_quality, observations, questions_for_doctor, safety_note) if present, urgent_action.title, "
+        + "urgent_action.description, aiInsight, and keyFocus. Keep metric labels, JSON keys, and numeric values unchanged. "
+        + "Return ONLY valid JSON.\n\n"
+        + json.dumps(compact_in, ensure_ascii=False)
+    )
+
+    translated = {}
+    text, _ = _generate_with_gemini(trans_prompt, max_tokens=2800)
+    if text:
+        translated = _safe_extract_json(text)
+
+    if not translated and client:
+        for model in SUMMARY_MODELS:
+            if not is_model_available(model):
+                continue
+            try:
+                allowed, _ = acquire_api_slot("openrouter")
                 if not allowed:
-                    logger.warning(f"OpenRouter rate limit reached; retry after {retry_after}s.")
                     break
-                API_USAGE["openrouter_calls"] += 1
                 resp = client.chat.completions.create(
                     model=model,
-                    messages=[{"role": "user", "content": prompt}],
-                    timeout=REQUEST_TIMEOUT
+                    messages=[{"role": "user", "content": trans_prompt}],
+                    timeout=8,
                 )
-                res_text = _extract_text_from_response(resp)
-                if res_text:
-                    record_model_success(model)
-                    return _clean_json_string(res_text)
-            except TimeoutError:
-                logger.info(f"Timeout for {model}, trying next...")
+                ans = _extract_text_from_response(resp)
+                if ans:
+                    cand = _safe_extract_json(ans)
+                    if cand:
+                        record_model_success(model)
+                        translated = cand
+                        break
+            except Exception:
                 record_model_failure(model)
                 continue
-            except Exception as e:
-                last_error = str(e)
-                record_model_failure(model)
-                continue
-        return f"Error: {last_error}" if last_error else "Error: All models failed."
-    return "Error: Analysis failed."
 
-def simplify_medical_report_with_pageindex(pi_doc_id, language='en'):
-    """Uses PageIndex Cloud for reasoning-based JSON summary."""
-    lang_instr = "Hindi" if language == 'hi' else "English"
-    prompt = f"Analyze the following indexed medical report context. Generate a clinical JSON summary report in {lang_instr} language as requested."
-    text = chat_with_report(pi_doc_id, prompt, system_prompt=SYSTEM_PROMPT)
-    if text.startswith("Error"): return text
-    return _clean_json_string(text)
+    if not translated:
+        local_text, _ = _generate_with_local_qwen(
+            f"Translate all JSON text values to {lang_name}. Return ONLY valid JSON.",
+            json.dumps(compact_in, ensure_ascii=False),
+            max_tokens=850,
+            json_mode=True,
+        )
+        if local_text:
+            translated = _safe_extract_json(local_text)
+
+    gender = str((summary_data.get("patient_info") or {}).get("gender") or "")
+    trans_metrics = translated.get("clinical_metrics") if isinstance(translated.get("clinical_metrics"), list) else []
+    updated_metrics = []
+    for idx, orig in enumerate(summary_data.get("clinical_metrics") or []):
+        new_desc = orig.get("description", "")
+        if idx < len(trans_metrics) and isinstance(trans_metrics[idx], dict):
+            new_desc = trans_metrics[idx].get("description") or new_desc
+        re_evaluated = _evaluate_biomarker_signal(
+            {**orig, "description": new_desc},
+            gender=gender,
+            language=lang,
+        )
+        updated_metrics.append(re_evaluated)
+
+    default_insight = "रिपोर्ट विश्लेषण पूरा हुआ।" if is_hi else "Report analysis complete."
+    default_focus = "मुख्य मापदंडों की जांच करें।" if is_hi else "Review flagged metrics below."
+    orig_insight = summary_data.get("aiInsight", "")
+    orig_focus = summary_data.get("keyFocus", "")
+
+    updated_imaging = summary_data.get("imaging_findings")
+    if isinstance(updated_imaging, dict) and isinstance(translated.get("imaging_findings"), dict):
+        t_img = translated["imaging_findings"]
+        updated_imaging = {
+            **updated_imaging,
+            "modality": t_img.get("modality") or updated_imaging.get("modality"),
+            "body_part": t_img.get("body_part") or updated_imaging.get("body_part"),
+            "scan_quality": t_img.get("scan_quality") or updated_imaging.get("scan_quality"),
+            "observations": t_img.get("observations") or updated_imaging.get("observations"),
+            "questions_for_doctor": t_img.get("questions_for_doctor") or updated_imaging.get("questions_for_doctor"),
+            "safety_note": t_img.get("safety_note") or updated_imaging.get("safety_note"),
+        }
+
+    return {
+        **summary_data,
+        "narrative_summary": translated.get("narrative_summary") or summary_data.get("narrative_summary", ""),
+        "clinical_metrics": updated_metrics,
+        **({"imaging_findings": updated_imaging} if updated_imaging else {}),
+        "urgent_action": translated.get("urgent_action") or summary_data.get("urgent_action"),
+        "aiInsight": translated.get("aiInsight") or (default_insight if is_hi and orig_insight == "Report analysis complete." else orig_insight),
+        "keyFocus": translated.get("keyFocus") or (default_focus if is_hi and orig_focus == "Review flagged metrics below." else orig_focus),
+    }
+
+def _format_verified_metrics_context(summary_data: dict | None) -> str:
+    """Build a compact block of source-verified metrics from the analyzed report."""
+    if not isinstance(summary_data, dict):
+        return ""
+    metrics = summary_data.get("clinical_metrics") or []
+    verified_lines = []
+    for m in metrics:
+        if not isinstance(m, dict):
+            continue
+        if m.get("verified") is False:
+            continue
+        label = m.get("label")
+        val = m.get("value_badge")
+        status = m.get("status")
+        page = m.get("source_page")
+        if label and val:
+            page_tag = f" (Page {page})" if page else ""
+            verified_lines.append(f"- {label}: {val} [{status}]{page_tag}")
+    if not verified_lines:
+        return ""
+    return "[VERIFIED REPORT METRICS]\n" + "\n".join(verified_lines[:20])
+
+
+def _try_pageindex_qa(
+    report_id: str,
+    question: str,
+    language: str,
+    pi_doc_id: str,
+    system_prompt: str,
+    evidence: dict | None = None,
+) -> str:
+    """Query PageIndex Cloud RAG and cache successful responses."""
+    if not pi_doc_id:
+        return ""
+    try:
+        logger.info(f"Attempting PageIndex Q&A for {report_id}")
+        API_USAGE["pageindex_calls"] += 1
+        result = chat_with_report(pi_doc_id, question, system_prompt=system_prompt)
+        if result and not result.startswith("Error"):
+            try:
+                from utils.session_store import cache_response
+                cache_response(report_id, question, language, result,
+                               api_source="pageindex", model_used=pi_doc_id,
+                               cache_type="qa", evidence=evidence)
+            except Exception:
+                pass
+            return result
+    except Exception as e:
+        logger.error(f"PageIndex Q&A Failure: {e}")
+    return ""
 
 def get_clinical_recommendations(language='en', pi_doc_id=None, kb_data=None):
     """Hybrid clinical insights."""
-    lang_instr = "Hindi" if language == 'hi' else "English"
+    lang_instr = _get_lang_meta(language)["name"]
     prompt = f"""Provide a 2-sentence medical summary:
 1. AI Insight: Important finding about patient's results.
 2. Key Focus: Next step or suggestion.
@@ -414,13 +925,27 @@ Language: {lang_instr}"""
         return {"ai_insight": "रिपोर्ट विश्लेषण पूरा हुआ।", "key_focus": "मुख्य मापदंडों की जांच करें।"}
     return {"ai_insight": "Report analysis complete.", "key_focus": "Focus on flagged metrics."}
 
-def answer_followup_question(report_id, question, language='en', pi_doc_id=None, kb_data=None, raw_text=""):
+def answer_followup_question(
+    report_id,
+    question,
+    language='en',
+    pi_doc_id=None,
+    kb_data=None,
+    raw_text="",
+    summary_data=None,
+    return_evidence: bool = False,
+):
     """
-    Resilient multi-layered Q&A system with caching optimization.
-    Checks cache before making API calls to reduce rate limit usage.
+    Resilient multi-layered Q&A system with page-aware chunked retrieval,
+    verified metric grounding, PageIndex Cloud routing, and SQLite caching.
     """
     global API_USAGE
-    
+
+    def _pack(ans_text: str, ev: dict | None = None):
+        if return_evidence:
+            return ans_text, (ev or {"source_type": "general_knowledge", "sources": [], "verified_metrics": []})
+        return ans_text
+
     # --- CHECK CACHE FIRST ---
     try:
         from utils.session_store import get_cached_response
@@ -428,23 +953,78 @@ def answer_followup_question(report_id, question, language='en', pi_doc_id=None,
         if cached:
             API_USAGE["cache_hits"] += 1
             print(f"DEBUG: CACHE HIT for Q: '{question[:50]}...' (hits: {cached.get('hit_count', 1)})")
-            return cached["text"]
+            cached_ev = cached.get("evidence") or {
+                "source_type": cached.get("source") or "cache",
+                "sources": [],
+                "verified_metrics": [],
+            }
+            return _pack(cached["text"], cached_ev)
     except ImportError:
         pass
     except Exception as e:
         print(f"DEBUG: Cache lookup error: {e}")
     # --- END CACHE CHECK ---
     
-    instr = "Hindi" if language == 'hi' else "English"
+    instr = _get_lang_meta(language)["name"]
     kb_context = lookup_kb(question, kb_data or []) if kb_data else ""
-    system_prompt = f"{FOLLOW_UP_SYSTEM_PROMPT}\nLanguage Requested: {instr}\n{kb_context}"
+    verified_block = _format_verified_metrics_context(summary_data)
+    verified_metric_lines = [
+        ln[2:] for ln in verified_block.splitlines()[1:] if ln.startswith("- ")
+    ] if verified_block else []
 
-    # --- LEVEL 1: Fast Direct Raw-Text RAG (Gemini -> Local Qwen -> OpenRouter) ---
-    if raw_text and len(raw_text.strip()) > 50:
+    system_parts = [FOLLOW_UP_SYSTEM_PROMPT, f"Language Requested: {instr}"]
+    if verified_block:
+        system_parts.append(verified_block)
+    if kb_context:
+        system_parts.append(kb_context)
+    system_prompt = "\n\n".join(system_parts)
+
+    clean_raw = (raw_text or "").strip()
+    has_valid_raw_text = len(clean_raw) > 50 and not clean_raw.startswith("Error:")
+    prefer_pageindex = bool(pi_doc_id) and (
+        not has_valid_raw_text
+        or Config.RAG_PRIMARY_MODE == "pageindex"
+        or len(clean_raw) > MAX_INPUT_CHARS
+    )
+
+    # --- OPTIONAL PRIMARY ROUTE: PageIndex Cloud (long/scanned reports or pageindex mode) ---
+    if prefer_pageindex:
+        pi_ev = {
+            "source_type": "pageindex",
+            "sources": [],
+            "verified_metrics": verified_metric_lines[:6],
+        }
+        pi_ans = _try_pageindex_qa(report_id, question, language, pi_doc_id, system_prompt, evidence=pi_ev)
+        if pi_ans:
+            return _pack(pi_ans, pi_ev)
+
+    # --- LEVEL 1: Page-Aware Chunked Raw-Text RAG (Gemini -> Local Qwen -> OpenRouter) ---
+    if has_valid_raw_text:
         try:
-            logger.info(f"Attempting fast direct Q&A for {report_id}")
-            context_prompt = f"REPORT CONTEXT FROM PDF:\n{raw_text[:MAX_INPUT_CHARS]}\n\nQUESTION FROM PATIENT: {question}"
-            local_context_prompt = f"REPORT CONTEXT FROM PDF:\n{raw_text[:LOCAL_MAX_INPUT_CHARS]}\n\nQUESTION FROM PATIENT: {question}"
+            logger.info(f"Attempting chunked raw-text Q&A for {report_id}")
+            cloud_context, cloud_sources = retrieve_relevant_chunks_with_sources(
+                clean_raw, question, kb_data=kb_data, max_chars=MAX_INPUT_CHARS
+            )
+            local_context, local_sources = retrieve_relevant_chunks_with_sources(
+                clean_raw, question, kb_data=kb_data, max_chars=LOCAL_MAX_INPUT_CHARS
+            )
+            cloud_ev = {
+                "source_type": "chunked_rag",
+                "sources": cloud_sources,
+                "verified_metrics": verified_metric_lines[:6],
+            }
+            local_ev = {
+                "source_type": "chunked_rag",
+                "sources": local_sources,
+                "verified_metrics": verified_metric_lines[:6],
+            }
+            lang_tail = (
+                "\nIMPORTANT: Reply ONLY in natural, simple Hindi (Devanagari script / हिंदी) in 1-2 short sentences."
+                if language == "hi"
+                else f"\nIMPORTANT: Reply ONLY in simple {instr} in 1-2 short sentences."
+            )
+            context_prompt = f"REPORT CONTEXT FROM PDF:\n{cloud_context}\n\nQUESTION FROM PATIENT: {question}{lang_tail}"
+            local_context_prompt = f"REPORT CONTEXT FROM PDF:\n{local_context}\n\nQUESTION FROM PATIENT: {question}{lang_tail}"
             full_p = f"{system_prompt}\n\n{context_prompt}"
 
             # 1a. Gemini Direct (fastest cloud path ~1s)
@@ -454,22 +1034,13 @@ def answer_followup_question(report_id, question, language='en', pi_doc_id=None,
                 try:
                     from utils.session_store import cache_response
                     cache_response(report_id, question, language, text,
-                                   api_source="gemini_direct", model_used="gemini-2.0-flash", cache_type="qa")
-                except: pass
-                return text
+                                   api_source="gemini_direct", model_used="gemini-2.0-flash",
+                                   cache_type="qa", evidence=cloud_ev)
+                except Exception:
+                    pass
+                return _pack(text, cloud_ev)
 
-            # 1b. Hybrid Local Qwen2.5-3B GGUF when Gemini is unavailable/rate-limited
-            local_text, local_err = _generate_with_local_qwen(system_prompt, local_context_prompt, max_tokens=220)
-            if local_text:
-                logger.info("Fast Q&A Success (Local Qwen2.5-3B GGUF).")
-                try:
-                    from utils.session_store import cache_response
-                    cache_response(report_id, question, language, local_text,
-                                   api_source="local_qwen", model_used="qwen2.5-3b-instruct-q4_k_m", cache_type="qa")
-                except: pass
-                return local_text
-
-            # 1c. Failover to OpenRouter with circuit breaker
+            # 1b. Fast Cloud Failover to OpenRouter BEFORE slow CPU Local Qwen
             if client:
                 for model in FOLLOW_UP_MODELS:
                     if not is_model_available(model):
@@ -483,7 +1054,7 @@ def answer_followup_question(report_id, question, language='en', pi_doc_id=None,
                         resp = client.chat.completions.create(
                             model=model,
                             messages=[{"role": "user", "content": full_p}],
-                            timeout=REQUEST_TIMEOUT
+                            timeout=7,
                         )
                         ans = _extract_text_from_response(resp)
                         if ans:
@@ -492,9 +1063,11 @@ def answer_followup_question(report_id, question, language='en', pi_doc_id=None,
                             try:
                                 from utils.session_store import cache_response
                                 cache_response(report_id, question, language, ans,
-                                               api_source="openrouter", model_used=model, cache_type="qa")
-                            except: pass
-                            return ans
+                                               api_source="openrouter", model_used=model,
+                                               cache_type="qa", evidence=cloud_ev)
+                            except Exception:
+                                pass
+                            return _pack(ans, cloud_ev)
                     except TimeoutError:
                         record_model_failure(model)
                         continue
@@ -502,52 +1075,70 @@ def answer_followup_question(report_id, question, language='en', pi_doc_id=None,
                         logger.error(f"OpenRouter error: {e}")
                         record_model_failure(model)
                         continue
+
+            # 1c. Offline Local Fallback: Qwen2.5-3B GGUF
+            local_text, local_err = _generate_with_local_qwen(system_prompt, local_context_prompt, max_tokens=160)
+            if local_text:
+                logger.info("Fast Q&A Success (Local Qwen2.5-3B GGUF).")
+                try:
+                    from utils.session_store import cache_response
+                    cache_response(report_id, question, language, local_text,
+                                   api_source="local_qwen", model_used="qwen2.5-3b-instruct-q4_k_m",
+                                   cache_type="qa", evidence=local_ev)
+                except Exception:
+                    pass
+                return _pack(local_text, local_ev)
         except Exception as e:
             logger.error(f"Fast direct Q&A failure: {e}")
 
     # --- LEVEL 2: PageIndex Cloud RAG Fallback ---
-    if pi_doc_id:
-        try:
-            logger.info(f"Attempting PageIndex Q&A fallback for {report_id}")
-            API_USAGE["pageindex_calls"] += 1
-            result = chat_with_report(pi_doc_id, question, system_prompt=system_prompt)
-            if result and not result.startswith("Error"):
-                try:
-                    from utils.session_store import cache_response
-                    cache_response(report_id, question, language, result,
-                                   api_source="pageindex", model_used=pi_doc_id, cache_type="qa")
-                except: pass
-                return result
-        except Exception as e:
-            logger.error(f"PageIndex Q&A Failure: {e}")
+    if pi_doc_id and not prefer_pageindex:
+        pi_ev = {
+            "source_type": "pageindex",
+            "sources": [],
+            "verified_metrics": verified_metric_lines[:6],
+        }
+        pi_ans = _try_pageindex_qa(report_id, question, language, pi_doc_id, system_prompt, evidence=pi_ev)
+        if pi_ans:
+            return _pack(pi_ans, pi_ev)
 
-    # --- LEVEL 3: General Knowledge / Emergency Fallback ---
+    # --- LEVEL 3: General Knowledge / Emergency Fallback (not cached when report context existed) ---
     logger.info(f"Attempting LEVEL 3 Q&A (General Knowledge) for {report_id}")
+    gen_ev = {
+        "source_type": "general_knowledge",
+        "sources": [],
+        "verified_metrics": [],
+    }
     prompt = f"[CRITICAL: No specific report context available. Answer as a general medical assistant.]\n{system_prompt}\n\nQuestion: {question}"
     
     text, err = _generate_with_gemini(prompt)
     if text:
-        # Cache even the fallback response
-        try:
-            from utils.session_store import cache_response
-            cache_response(report_id, question, language, text,
-                           api_source="gemini_fallback", model_used="gemini-general", cache_type="qa")
-        except: pass
-        return text
+        if not has_valid_raw_text and not pi_doc_id:
+            try:
+                from utils.session_store import cache_response
+                cache_response(report_id, question, language, text,
+                               api_source="gemini_fallback", model_used="gemini-general",
+                               cache_type="qa", evidence=gen_ev)
+            except Exception:
+                pass
+        return _pack(text, gen_ev)
 
     # Hybrid Local Fallback: Qwen2.5-3B GGUF for general knowledge
     local_text, _ = _generate_with_local_qwen(system_prompt, f"Question: {question}", max_tokens=250)
     if local_text:
-        try:
-            from utils.session_store import cache_response
-            cache_response(report_id, question, language, local_text,
-                           api_source="local_qwen_fallback", model_used="qwen2.5-3b-instruct-q4_k_m", cache_type="qa")
-        except: pass
-        return local_text
+        if not has_valid_raw_text and not pi_doc_id:
+            try:
+                from utils.session_store import cache_response
+                cache_response(report_id, question, language, local_text,
+                               api_source="local_qwen_fallback", model_used="qwen2.5-3b-instruct-q4_k_m",
+                               cache_type="qa", evidence=gen_ev)
+            except Exception:
+                pass
+        return _pack(local_text, gen_ev)
     
     if language == 'hi':
-        return "मुझे खेद है, मैं अभी आपकी रिपोर्ट के विवरण तक नहीं पहुंच पा रहा हूं। कृपया बाद में प्रयास करें या अपने डॉक्टर से परामर्श करें।"
-    return "I'm sorry, I'm having trouble accessing your report context right now. Please try again later or consult your doctor."
+        return _pack("मुझे खेद है, मैं अभी आपकी रिपोर्ट के विवरण तक नहीं पहुंच पा रहा हूं। कृपया बाद में प्रयास करें या अपने डॉक्टर से परामर्श करें।", gen_ev)
+    return _pack("I'm sorry, I'm having trouble accessing your report context right now. Please try again later or consult your doctor.", gen_ev)
 
 
 # ============ API USAGE AND MONITORING ============

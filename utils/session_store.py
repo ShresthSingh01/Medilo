@@ -23,7 +23,28 @@ def init_db():
                 pi_doc_id TEXT,
                 audio_url TEXT,
                 raw_text TEXT,
+                user_id TEXT,
+                filename TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                display_name TEXT,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS auth_tokens (
+                token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP
             )
         ''')
         
@@ -57,6 +78,16 @@ def init_db():
         try:
             cursor.execute('ALTER TABLE sessions ADD COLUMN raw_text TEXT')
         except: pass
+        try:
+            cursor.execute('ALTER TABLE sessions ADD COLUMN user_id TEXT')
+        except: pass
+        try:
+            cursor.execute('ALTER TABLE sessions ADD COLUMN filename TEXT')
+        except: pass
+        try:
+            cursor.execute('ALTER TABLE api_response_cache ADD COLUMN evidence_json TEXT')
+        except: pass
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, created_at)')
         conn.commit()
 
 
@@ -88,7 +119,7 @@ def get_cached_response(report_id: str, question: str, language: str, cache_type
             
             # Get cached response
             cursor.execute('''
-                SELECT response_text, audio_url, api_source, model_used, hit_count, created_at
+                SELECT response_text, audio_url, api_source, model_used, hit_count, created_at, evidence_json
                 FROM api_response_cache 
                 WHERE cache_key = ?
             ''', (cache_key,))
@@ -97,7 +128,13 @@ def get_cached_response(report_id: str, question: str, language: str, cache_type
             if not row:
                 return None
             
-            response_text, audio_url, api_source, model_used, hit_count, created_at = row
+            response_text, audio_url, api_source, model_used, hit_count, created_at, evidence_json = row
+            parsed_evidence = None
+            if evidence_json:
+                try:
+                    parsed_evidence = json.loads(evidence_json)
+                except Exception:
+                    parsed_evidence = None
             
             # Check if cache is expired
             created_timestamp = time.mktime(time.strptime(created_at, '%Y-%m-%d %H:%M:%S'))
@@ -121,7 +158,8 @@ def get_cached_response(report_id: str, question: str, language: str, cache_type
                 "source": api_source,
                 "model": model_used,
                 "hit_count": hit_count + 1,
-                "cached": True
+                "cached": True,
+                "evidence": parsed_evidence,
             }
             
     except Exception as e:
@@ -132,20 +170,21 @@ def get_cached_response(report_id: str, question: str, language: str, cache_type
 def cache_response(report_id: str, question: str, language: str, 
                    response_text: str, audio_url: str = None,
                    api_source: str = None, model_used: str = None,
-                   cache_type: str = "qa") -> bool:
+                   cache_type: str = "qa", evidence: dict = None) -> bool:
     """
     Store an API response in the cache.
     """
     cache_key = generate_cache_key(report_id, question, language, cache_type)
+    evidence_json = json.dumps(evidence) if evidence else None
     
     try:
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO api_response_cache 
-                (cache_key, response_text, audio_url, api_source, model_used, created_at, hit_count, last_accessed)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)
-            ''', (cache_key, response_text, audio_url, api_source, model_used))
+                (cache_key, response_text, audio_url, api_source, model_used, evidence_json, created_at, hit_count, last_accessed)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)
+            ''', (cache_key, response_text, audio_url, api_source, model_used, evidence_json))
             conn.commit()
             return True
     except Exception as e:
@@ -259,16 +298,16 @@ def cleanup_expired_cache():
         print(f"DEBUG: Error cleaning up cache: {e}")
         return 0
 
-def save_session(report_id, summary_data, language, pi_doc_id=None, audio_url=None, raw_text=None):
+def save_session(report_id, summary_data, language, pi_doc_id=None, audio_url=None, raw_text=None, user_id=None, filename=None):
     """Upserts a session record as a JSON blob."""
     try:
         summary_json = json.dumps(summary_data)
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                INSERT OR REPLACE INTO sessions (report_id, summary_data, language, pi_doc_id, audio_url, raw_text)
-                VALUES (?, ?, ?, ?, ?, ?)
-            ''', (report_id, summary_json, language, pi_doc_id, audio_url, raw_text))
+                INSERT OR REPLACE INTO sessions (report_id, summary_data, language, pi_doc_id, audio_url, raw_text, user_id, filename)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (report_id, summary_json, language, pi_doc_id, audio_url, raw_text, user_id, filename))
             conn.commit()
     except Exception as e:
         print(f"DEBUG: Error saving session to SQLite: {e}")
@@ -280,7 +319,7 @@ def get_session(report_id):
     try:
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
-            cursor.execute('SELECT summary_data, language, pi_doc_id, audio_url, raw_text FROM sessions WHERE report_id = ?', (report_id,))
+            cursor.execute('SELECT summary_data, language, pi_doc_id, audio_url, raw_text, user_id, filename FROM sessions WHERE report_id = ?', (report_id,))
             row = cursor.fetchone()
             if row:
                 return {
@@ -289,11 +328,51 @@ def get_session(report_id):
                     "pi_doc_id": row[2],
                     "audio_url": row[3],
                     "raw_text": row[4],
+                    "user_id": row[5],
+                    "filename": row[6],
                     "ready": True
                 }
     except Exception as e:
         print(f"DEBUG: Error getting session {report_id}: {e}")
     return None
+
+def list_user_history(user_id: str) -> list[dict]:
+    """Return report history metadata isolated to a specific user_id, newest first."""
+    if not user_id or not os.path.exists(DB_PATH):
+        return []
+    items = []
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute('''
+                SELECT report_id, summary_data, language, filename, created_at
+                FROM sessions
+                WHERE user_id = ?
+                ORDER BY datetime(created_at) DESC, rowid DESC
+            ''', (user_id,)).fetchall()
+            for rid, summary_raw, lang, filename, created_at in rows:
+                try:
+                    summary = json.loads(summary_raw or "{}")
+                except Exception:
+                    summary = {}
+                patient = (summary.get("patient_info") or {}).get("name") or "Clinical Report"
+                metrics = summary.get("clinical_metrics") or []
+                urgent = sum(1 for m in metrics if str(m.get("status", "")).lower() in ("red", "urgent", "high", "low", "abnormal"))
+                attention = sum(1 for m in metrics if str(m.get("status", "")).lower() in ("yellow", "orange", "amber", "attention", "borderline"))
+                normal = max(0, len(metrics) - urgent - attention)
+                items.append({
+                    "reportId": rid,
+                    "patientName": patient,
+                    "filename": filename or "Medical Report.pdf",
+                    "language": lang or "en",
+                    "createdAt": created_at,
+                    "metricCount": len(metrics),
+                    "urgentCount": urgent,
+                    "attentionCount": attention,
+                    "normalCount": normal,
+                })
+    except Exception as e:
+        print(f"DEBUG: Error listing history for {user_id}: {e}")
+    return items
 
 def load_all_sessions():
     """Returns all sessions."""

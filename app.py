@@ -9,19 +9,26 @@ from time import time
 from typing import Optional
 import uuid
 
-from fastapi import BackgroundTasks, Body, FastAPI, File, Form, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
 
 # Import utilities
 from config import Config, validate_config
-from utils.pdf_reader import extract_text_from_pdf
+from utils.pdf_reader import extract_text_from_pdf, _extract_text_via_rapidocr
+from utils.imaging_helper import (
+    analyze_medical_imaging,
+    classify_image_input,
+    convert_dicom_to_png,
+)
 from utils.ai_helper import (
     simplify_medical_report,
     answer_followup_question,
     normalize_summary_payload,
+    translate_summary_payload,
     get_api_usage_stats,
     reset_api_usage,
     prewarm_local_llm_async,
@@ -35,7 +42,15 @@ from utils.session_store import (
     save_session,
     load_all_sessions,
     get_session,
+    delete_session,
     cleanup_expired_cache,
+    list_user_history,
+)
+from utils.auth_helper import (
+    register_user as auth_register_user,
+    login_user as auth_login_user,
+    get_user_by_token,
+    revoke_token,
 )
 
 # --- Initial Logging Setup ---
@@ -62,7 +77,7 @@ RATE_LIMIT_CONFIG = {
     "per_report": {"max": 10, "window": 60},  # 10 questions per report per minute
     "global": {"max": 30, "window": 60},      # 30 questions per minute globally
     "uploads": {"max": 5, "window": 60},      # 5 PDF uploads per minute globally
-    "voice": {"max": 15, "window": 60},       # 15 TTS requests per minute globally
+    "voice": {"max": 30, "window": 60},       # 30 TTS requests per minute globally
 }
 
 
@@ -82,6 +97,7 @@ class FollowupRequest(BaseModel):
     reportId: Optional[str] = None
     question: str = ""
     language: str = "en"
+    includeVoice: bool = True
 
 
 class VoiceRequest(BaseModel):
@@ -92,6 +108,35 @@ class VoiceRequest(BaseModel):
 class RateLimitRequest(BaseModel):
     reportId: str = "global"
     question: str = ""
+
+
+class AuthRegisterRequest(BaseModel):
+    username: str
+    password: str
+    displayName: str = ""
+
+
+class AuthLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def _extract_token(request: Request) -> Optional[str]:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip() or None
+    return None
+
+
+def _get_optional_user(request: Request) -> Optional[dict]:
+    return get_user_by_token(_extract_token(request))
+
+
+def _can_access_report(context: dict, user: Optional[dict]) -> bool:
+    owner_id = context.get("user_id")
+    if not owner_id:
+        return True
+    return bool(user and user.get("id") == owner_id)
 
 
 # --- Lifespan ---
@@ -119,14 +164,39 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Medilo API", lifespan=lifespan)
 
+FRONTEND_DIST_DIR = os.path.join(Config.BASE_DIR, "frontend", "dist")
+FRONTEND_INDEX_FILE = os.path.join(FRONTEND_DIST_DIR, "index.html")
+FRONTEND_ASSETS_DIR = os.path.join(FRONTEND_DIST_DIR, "assets")
+
+
+class _ApiPrefixStripMiddleware:
+    """Allow built frontend (/api/*) to hit FastAPI directly without a Vite proxy."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if path == "/api":
+                scope = {**scope, "path": "/"}
+            elif path.startswith("/api/"):
+                scope = {**scope, "path": path[4:]}
+        await self.asgi_app(scope, receive, send)
+
+
 # Enable CORS for React frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=Config.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(_ApiPrefixStripMiddleware)
+
+if os.path.isdir(FRONTEND_ASSETS_DIR):
+    app.mount("/assets", StaticFiles(directory=FRONTEND_ASSETS_DIR), name="frontend-assets")
 
 
 # --- Helpers ---
@@ -142,18 +212,69 @@ def secure_filename(filename: str) -> str:
 
 
 # --- Health & Status Routes ---
-@app.get("/")
-def health_check():
+@app.get("/health")
+def health_endpoint():
     return JSONResponse({"status": "ok", "service": "Medilo API"}, status_code=200)
+
+
+@app.get("/")
+def health_check(request: Request):
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/html" in accept and os.path.isfile(FRONTEND_INDEX_FILE):
+        return FileResponse(FRONTEND_INDEX_FILE, media_type="text/html")
+    return JSONResponse({"status": "ok", "service": "Medilo API"}, status_code=200)
+
+
+# --- Local Auth & User History Routes ---
+@app.post("/auth/register")
+def register_endpoint(payload: AuthRegisterRequest = Body(...)):
+    res, err = auth_register_user(payload.username, payload.password, payload.displayName)
+    if err or not res:
+        return JSONResponse({"error": err or "Registration failed"}, status_code=400)
+    return JSONResponse(res, status_code=200)
+
+
+@app.post("/auth/login")
+def login_endpoint(payload: AuthLoginRequest = Body(...)):
+    res, err = auth_login_user(payload.username, payload.password)
+    if err or not res:
+        return JSONResponse({"error": err or "Invalid credentials"}, status_code=401)
+    return JSONResponse(res, status_code=200)
+
+
+@app.post("/auth/logout")
+def logout_endpoint(request: Request):
+    revoke_token(_extract_token(request))
+    return JSONResponse({"status": "logged_out"}, status_code=200)
+
+
+@app.get("/auth/me")
+def me_endpoint(request: Request):
+    user = _get_optional_user(request)
+    if not user:
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    return JSONResponse({"user": user}, status_code=200)
+
+
+@app.get("/history")
+def user_history_endpoint(request: Request):
+    user = _get_optional_user(request)
+    if not user:
+        return JSONResponse({"error": "Authentication required"}, status_code=401)
+    items = list_user_history(user["id"])
+    return JSONResponse({"items": items, "user": user}, status_code=200)
 
 
 # --- API Endpoints ---
 @app.post("/upload")
 async def upload_file(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(None),
     language: str = Form("en"),
 ):
+    user = _get_optional_user(request)
+    user_id = user["id"] if user else None
     if file is None:
         return JSONResponse({"error": "No file part"}, status_code=400)
 
@@ -161,7 +282,7 @@ async def upload_file(
         return JSONResponse({"error": "No selected file"}, status_code=400)
 
     if not allowed_file(file.filename):
-        return JSONResponse({"error": "Allowed file types: PDF"}, status_code=400)
+        return JSONResponse({"error": "Allowed file types: PDF, PNG, JPG, WEBP, DCM"}, status_code=400)
 
     contents = await file.read()
     if len(contents) > Config.MAX_CONTENT_LENGTH:
@@ -184,7 +305,12 @@ async def upload_file(
     with open(filepath, "wb") as f:
         f.write(contents)
 
-    REPORT_CONTEXTS[report_id] = {"ready": False, "status": "Initializing..."}
+    REPORT_CONTEXTS[report_id] = {
+        "ready": False,
+        "status": "Initializing...",
+        "user_id": user_id,
+        "filename": file.filename,
+    }
 
     logger.info(f"Starting background processing for report {report_id}")
     background_tasks.add_task(process_report_async, report_id, filepath, language)
@@ -199,7 +325,7 @@ async def upload_file(
 
 
 @app.get("/status/{report_id}")
-def get_status(report_id: str):
+def get_status(report_id: str, request: Request):
     if report_id not in REPORT_CONTEXTS:
         session_data = get_session(report_id)
         if session_data:
@@ -208,6 +334,8 @@ def get_status(report_id: str):
             return JSONResponse({"error": "Not found"}, status_code=404)
 
     context = REPORT_CONTEXTS[report_id]
+    if not _can_access_report(context, _get_optional_user(request)):
+        return JSONResponse({"error": "Access denied"}, status_code=403)
     return JSONResponse(
         {
             "ready": context.get("ready", False),
@@ -218,7 +346,7 @@ def get_status(report_id: str):
 
 
 @app.get("/report/{report_id}")
-def get_report(report_id: str):
+def get_report(report_id: str, request: Request):
     if report_id not in REPORT_CONTEXTS:
         session_data = get_session(report_id)
         if session_data:
@@ -227,6 +355,8 @@ def get_report(report_id: str):
             return JSONResponse({"error": "Not found"}, status_code=404)
 
     context = REPORT_CONTEXTS[report_id]
+    if not _can_access_report(context, _get_optional_user(request)):
+        return JSONResponse({"error": "Access denied"}, status_code=403)
     if not context.get("ready"):
         return JSONResponse(
             {
@@ -264,10 +394,19 @@ def _index_report_background(report_id: str, filepath: str):
                     pi_doc_id=pi_doc_id,
                     audio_url=ctx.get("audio_url"),
                     raw_text=ctx.get("raw_text", ""),
+                    user_id=ctx.get("user_id"),
+                    filename=ctx.get("filename"),
                 )
             logger.info(f"Background PageIndex complete for {report_id}: {pi_doc_id}")
     except Exception as e:
         logger.error(f"Background PageIndex error for {report_id}: {e}")
+    finally:
+        if not Config.KEEP_UPLOADS and filepath and os.path.exists(filepath):
+            try:
+                os.remove(filepath)
+                logger.info(f"Auto-purged temporary upload for {report_id}")
+            except OSError as rm_err:
+                logger.warning(f"Failed to remove temporary upload {filepath}: {rm_err}")
 
 
 def _safe_parse_summary_json(summary_raw: str) -> dict:
@@ -335,20 +474,57 @@ def _safe_parse_summary_json(summary_raw: str) -> dict:
         except Exception:
             pass
 
-    # Recover truncated JSON by closing open brackets/braces
+    # Recover truncated JSON by closing open strings/brackets or stepping back to last valid boundary
     start = cleaned.find("{")
     if start != -1:
         fragment = cleaned[start:]
-        last_comma = fragment.rfind(",")
-        if last_comma > 0:
-            candidate = fragment[:last_comma]
-            open_braces = candidate.count("{") - candidate.count("}")
+        # First try closing an unclosed string + open brackets/braces directly
+        for suffix in ('"', ''):
+            candidate = fragment + suffix
             open_brackets = candidate.count("[") - candidate.count("]")
+            open_braces = candidate.count("{") - candidate.count("}")
             repaired = candidate + ("]" * max(0, open_brackets)) + ("}" * max(0, open_braces))
             try:
-                return json.loads(repaired)
+                parsed = json.loads(repaired)
+                if isinstance(parsed, dict):
+                    return parsed
             except Exception:
                 pass
+
+        # Step backwards across commas/braces to salvage complete fields
+        pos = len(fragment)
+        for _ in range(12):
+            cut = max(fragment.rfind("},", 0, pos), fragment.rfind(",", 0, pos))
+            if cut <= 0:
+                break
+            candidate = fragment[: cut + (1 if fragment[cut : cut + 2] == "}," else 0)]
+            open_brackets = candidate.count("[") - candidate.count("]")
+            open_braces = candidate.count("{") - candidate.count("}")
+            repaired = candidate + ("]" * max(0, open_brackets)) + ("}" * max(0, open_braces))
+            try:
+                parsed = json.loads(repaired)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pos = cut
+
+        # Regex salvage so raw JSON never leaks into narrative_summary
+        salvaged: dict = {}
+        ns_match = re.search(r'"narrative_summary"\s*:\s*"([^"]*)', fragment)
+        if ns_match and ns_match.group(1).strip():
+            salvaged["narrative_summary"] = ns_match.group(1).strip()
+        metrics = []
+        for m_obj in re.finditer(r'\{[^{}]*"label"\s*:[^{}]*\}', fragment):
+            try:
+                item = json.loads(m_obj.group(0))
+                if isinstance(item, dict) and item.get("label"):
+                    metrics.append(item)
+            except Exception:
+                pass
+        if metrics:
+            salvaged["clinical_metrics"] = metrics
+        if salvaged:
+            return salvaged
 
     # Last-resort plain-text fallback so report never fails
     return {"narrative_summary": cleaned[:600] if cleaned else "Report processed."}
@@ -356,39 +532,64 @@ def _safe_parse_summary_json(summary_raw: str) -> dict:
 
 def process_report_async(report_id: str, filepath: str, language: str):
     try:
-        REPORT_CONTEXTS[report_id]["status"] = "Extracting text..."
-        raw_text = extract_text_from_pdf(filepath)
+        ext = os.path.splitext(filepath)[1].lower()
+        summary_data = None
+        raw_text = ""
 
-        # Start PageIndex indexing in parallel so it never blocks the fast summary path
-        REPORT_CONTEXTS[report_id]["status"] = "Indexing report..."
-        threading.Thread(
-            target=_index_report_background,
-            args=(report_id, filepath),
-            daemon=True,
-        ).start()
+        if ext == ".dcm":
+            REPORT_CONTEXTS[report_id]["status"] = "Reading DICOM scan..."
+            png_bytes, dicom_meta = convert_dicom_to_png(filepath)
+            REPORT_CONTEXTS[report_id]["status"] = "Analyzing medical imaging..."
+            summary_data, raw_text = analyze_medical_imaging(
+                png_bytes, mime_type="image/png", language=language, dicom_meta=dicom_meta
+            )
+        elif ext in (".png", ".jpg", ".jpeg", ".webp"):
+            REPORT_CONTEXTS[report_id]["status"] = "Scanning uploaded image..."
+            with open(filepath, "rb") as f:
+                img_bytes = f.read()
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            quick_ocr = _extract_text_via_rapidocr([(1, img_bytes, mime)])
+            if classify_image_input(quick_ocr) == "imaging_scan":
+                REPORT_CONTEXTS[report_id]["status"] = "Analyzing medical imaging..."
+                summary_data, raw_text = analyze_medical_imaging(
+                    img_bytes, mime_type=mime, language=language
+                )
 
-        REPORT_CONTEXTS[report_id]["status"] = "Analyzing biomarkers..."
-        summary_raw = simplify_medical_report(raw_text, language=language)
-        summary_data = _safe_parse_summary_json(summary_raw)
+        if summary_data is None:
+            REPORT_CONTEXTS[report_id]["status"] = "Extracting text..."
+            raw_text = extract_text_from_pdf(filepath)
 
-        summary_data = normalize_summary_payload(summary_data, raw_text, language=language)
+            # Start PageIndex indexing in parallel so it never blocks the fast summary path
+            if ext == ".pdf":
+                REPORT_CONTEXTS[report_id]["status"] = "Indexing report..."
+                threading.Thread(
+                    target=_index_report_background,
+                    args=(report_id, filepath),
+                    daemon=True,
+                ).start()
 
-        REPORT_CONTEXTS[report_id]["status"] = "Synthesizing voice..."
-        voice_text = summary_data.get("narrative_summary", "Summary processing complete.")
-        voice_result = generate_voice_summary(voice_text, language=language)
-        audio_url = voice_result.get("audioUrl")
+            REPORT_CONTEXTS[report_id]["status"] = "Analyzing biomarkers..."
+            summary_raw = simplify_medical_report(raw_text, language=language)
+            summary_data = _safe_parse_summary_json(summary_raw)
+            summary_data = normalize_summary_payload(summary_data, raw_text, language=language)
 
         pi_doc_id = REPORT_CONTEXTS[report_id].get("pi_doc_id")
+        owner_id = REPORT_CONTEXTS[report_id].get("user_id")
+        orig_filename = REPORT_CONTEXTS[report_id].get("filename")
 
-        # Update Context and DB
+        # Mark ready immediately so dashboard opens without waiting for TTS
         REPORT_CONTEXTS[report_id].update(
             {
                 "ready": True,
+                "status": "Complete",
                 "raw_text": raw_text,
                 "summary_data": summary_data,
                 "language": language,
                 "pi_doc_id": pi_doc_id,
-                "audio_url": audio_url,
+                "audio_url": None,
+                "user_id": owner_id,
+                "filename": orig_filename,
+                "translations": {language: summary_data},
             }
         )
         save_session(
@@ -396,9 +597,36 @@ def process_report_async(report_id: str, filepath: str, language: str):
             summary_data,
             language,
             pi_doc_id=pi_doc_id,
-            audio_url=audio_url,
+            audio_url=None,
             raw_text=raw_text,
+            user_id=owner_id,
+            filename=orig_filename,
         )
+
+        # Synthesize Murf summary voice asynchronously
+        def _bg_summary_voice():
+            try:
+                voice_text = summary_data.get("narrative_summary", "")
+                if not voice_text:
+                    return
+                voice_result = generate_voice_summary(voice_text, language=language)
+                bg_audio_url = voice_result.get("audioUrl")
+                if bg_audio_url and report_id in REPORT_CONTEXTS:
+                    REPORT_CONTEXTS[report_id]["audio_url"] = bg_audio_url
+                    save_session(
+                        report_id,
+                        summary_data,
+                        language,
+                        pi_doc_id=REPORT_CONTEXTS[report_id].get("pi_doc_id"),
+                        audio_url=bg_audio_url,
+                        raw_text=raw_text,
+                        user_id=owner_id,
+                        filename=orig_filename,
+                    )
+            except Exception as voice_err:
+                logger.warning(f"Background summary voice skipped for {report_id}: {voice_err}")
+
+        threading.Thread(target=_bg_summary_voice, daemon=True).start()
         logger.info(f"Background process complete for {report_id}")
 
     except Exception as e:
@@ -406,8 +634,75 @@ def process_report_async(report_id: str, filepath: str, language: str):
         REPORT_CONTEXTS[report_id]["status"] = f"Error: {e}"
 
 
+@app.delete("/report/{report_id}")
+def delete_report(report_id: str, request: Request):
+    """Permanently delete a report session, cached entries, and any uploaded PDF."""
+    existing_ctx = REPORT_CONTEXTS.get(report_id) or get_session(report_id)
+    if existing_ctx and not _can_access_report(existing_ctx, _get_optional_user(request)):
+        return JSONResponse({"error": "Access denied"}, status_code=403)
+    removed_ctx = REPORT_CONTEXTS.pop(report_id, None)
+    db_deleted = delete_session(report_id)
+
+    # Clean up any matching PDF in uploads/
+    if os.path.isdir(Config.UPLOAD_FOLDER):
+        for fname in os.listdir(Config.UPLOAD_FOLDER):
+            if fname.startswith(f"{report_id}_"):
+                try:
+                    os.remove(os.path.join(Config.UPLOAD_FOLDER, fname))
+                except OSError:
+                    pass
+
+    if not removed_ctx and not db_deleted:
+        return JSONResponse({"error": "Report not found"}, status_code=404)
+
+    return {"status": "deleted", "reportId": report_id}
+
+
+def _consume_ask_rate_limit(report_id: str, question: str) -> tuple[bool, dict]:
+    """Thread-safe sliding-window rate check for follow-up Q&A endpoints."""
+    current_time = time()
+    q_hash = hashlib.md5(f"{report_id}:{question}".encode()).hexdigest()[:8]
+    window = RATE_LIMIT_CONFIG["per_report"]["window"]
+
+    with RATE_LIMIT_LOCK:
+        RATE_LIMIT_STATE["report_asks"][report_id] = [
+            (t, h)
+            for t, h in RATE_LIMIT_STATE["report_asks"].get(report_id, [])
+            if current_time - t < window
+        ]
+        RATE_LIMIT_STATE["global_asks"] = [
+            (t, h)
+            for t, h in RATE_LIMIT_STATE["global_asks"]
+            if current_time - t < window
+        ]
+
+        report_count = len(RATE_LIMIT_STATE["report_asks"].get(report_id, []))
+        global_count = len(RATE_LIMIT_STATE["global_asks"])
+
+        if report_count < RATE_LIMIT_CONFIG["per_report"]["max"] and global_count < RATE_LIMIT_CONFIG["global"]["max"]:
+            RATE_LIMIT_STATE["report_asks"].setdefault(report_id, []).append((current_time, q_hash))
+            RATE_LIMIT_STATE["global_asks"].append((current_time, q_hash))
+            return True, {
+                "allowed": True,
+                "remaining_report": RATE_LIMIT_CONFIG["per_report"]["max"] - report_count - 1,
+                "remaining_global": RATE_LIMIT_CONFIG["global"]["max"] - global_count - 1,
+            }
+
+        report_requests = RATE_LIMIT_STATE["report_asks"].get(report_id, [])
+        first_request_time = report_requests[0][0] if report_requests else current_time
+        retry_after = max(1, int(window - (current_time - first_request_time)))
+        return False, {
+            "allowed": False,
+            "reason": "rate_limited",
+            "report_remaining": 0,
+            "global_remaining": max(0, RATE_LIMIT_CONFIG["global"]["max"] - global_count),
+            "retry_after": retry_after,
+            "error": f"Rate limit reached. Please wait {retry_after}s before asking again.",
+        }
+
+
 @app.post("/ask-followup")
-def ask_followup(payload: FollowupRequest = Body(default_factory=FollowupRequest)):
+def ask_followup(request: Request, payload: FollowupRequest = Body(default_factory=FollowupRequest)):
     try:
         report_id = payload.reportId
         question = (payload.question or "").strip()
@@ -415,6 +710,10 @@ def ask_followup(payload: FollowupRequest = Body(default_factory=FollowupRequest
 
         if not report_id:
             return JSONResponse({"error": "Report ID required"}, status_code=400)
+
+        allowed, limit_info = _consume_ask_rate_limit(report_id, question)
+        if not allowed:
+            return JSONResponse(limit_info, status_code=429)
 
         if report_id not in REPORT_CONTEXTS:
             session_data = get_session(report_id)
@@ -424,24 +723,33 @@ def ask_followup(payload: FollowupRequest = Body(default_factory=FollowupRequest
                 return JSONResponse({"error": "Context not found. Re-upload."}, status_code=404)
 
         report_context = REPORT_CONTEXTS[report_id]
+        if not _can_access_report(report_context, _get_optional_user(request)):
+            return JSONResponse({"error": "Access denied"}, status_code=403)
         pi_doc_id = report_context.get("pi_doc_id")
         raw_text = report_context.get("raw_text", "")
 
-        answer_text = answer_followup_question(
+        answer_text, evidence = answer_followup_question(
             report_id=report_id,
             question=question,
             language=language,
             pi_doc_id=pi_doc_id,
             kb_data=kb_data,
             raw_text=raw_text,
+            summary_data=report_context.get("summary_data"),
+            return_evidence=True,
         )
-        voice_result = generate_voice_audio(answer_text, language=language)
+        voice_result = (
+            generate_voice_audio(answer_text, language=language)
+            if payload.includeVoice
+            else {"audioUrl": None, "error": None}
+        )
 
         return JSONResponse(
             {
                 "answer": answer_text,
                 "audioUrl": voice_result.get("audioUrl"),
                 "voiceError": voice_result.get("error"),
+                "evidence": evidence,
             },
             status_code=200,
         )
@@ -510,60 +818,229 @@ def check_rate_limit(payload: RateLimitRequest = Body(default_factory=RateLimitR
     report_id = payload.reportId or "global"
     question = payload.question or ""
 
-    current_time = time()
-    q_hash = hashlib.md5(f"{report_id}:{question}".encode()).hexdigest()[:8]
+    allowed, info = _consume_ask_rate_limit(report_id, question)
+    return JSONResponse(info, status_code=200 if allowed else 429)
 
-    window = RATE_LIMIT_CONFIG["per_report"]["window"]
-    RATE_LIMIT_STATE["report_asks"][report_id] = [
-        (t, h)
-        for t, h in RATE_LIMIT_STATE["report_asks"].get(report_id, [])
-        if current_time - t < window
-    ]
-    RATE_LIMIT_STATE["global_asks"] = [
-        (t, h)
-        for t, h in RATE_LIMIT_STATE["global_asks"]
-        if current_time - t < window
-    ]
 
-    report_count = len(RATE_LIMIT_STATE["report_asks"].get(report_id, []))
-    global_count = len(RATE_LIMIT_STATE["global_asks"])
+class DemoReportRequest(BaseModel):
+    language: str = "en"
 
-    can_ask_report = report_count < RATE_LIMIT_CONFIG["per_report"]["max"]
-    can_ask_global = global_count < RATE_LIMIT_CONFIG["global"]["max"]
 
-    if can_ask_report and can_ask_global:
-        if report_id not in RATE_LIMIT_STATE["report_asks"]:
-            RATE_LIMIT_STATE["report_asks"][report_id] = []
-        RATE_LIMIT_STATE["report_asks"][report_id].append((current_time, q_hash))
-        RATE_LIMIT_STATE["global_asks"].append((current_time, q_hash))
+class TranslateReportRequest(BaseModel):
+    reportId: str
+    language: str = "en"
 
-        return JSONResponse(
+
+def _build_demo_raw_text() -> str:
+    return (
+        "[Page 1]\n"
+        "Medilo Diagnostics Centre | Lab Report #MDL-2026-418 | Date: 11 Dec 2026\n"
+        "Patient Name: Ramesh Sharma | Age: 67 Yrs | Gender: Male\n"
+        "HbA1c (Glycated Hemoglobin) | 7.2 % | Normal: 4.0 - 5.6 % | Diabetic: > 6.5%\n"
+        "Fasting Blood Sugar (FBS) | 118 mg/dL | Normal: 70 - 100 mg/dL\n"
+        "Hemoglobin (Hb) | 14.2 g/dL | Normal: 13.5 - 17.5 g/dL\n\n"
+        "[Page 2]\n"
+        "Lipid Profile & Thyroid Panel\n"
+        "LDL Cholesterol | 146 mg/dL | Optimal: < 100 mg/dL\n"
+        "HDL Cholesterol | 48 mg/dL | Desirable: > 40 mg/dL\n"
+        "TSH (Thyroid Stimulating Hormone) | 2.8 mIU/L | Normal: 0.4 - 4.0 mIU/L\n"
+        "Vitamin D (25-OH) | 22 ng/mL | Sufficient: 30 - 100 ng/mL\n"
+    )
+
+
+def _build_demo_summary(language: str, sample_raw_text: str) -> dict:
+    is_hi = language == "hi"
+    raw_summary = {
+        "patient_info": {
+            "name": "Ramesh Sharma",
+            "age": "67 Yrs",
+            "gender": "Male",
+            "centre": "Medilo Diagnostics Centre",
+            "date": "11 Dec 2026",
+            "report_no": "MDL-2026-418",
+        },
+        "narrative_summary": (
+            "रमेश जी, आपकी रिपोर्ट में हीमोग्लोबिन और थायरॉइड (TSH) बिल्कुल सामान्य हैं। "
+            "HbA1c (7.2%) और LDL कोलेस्ट्रॉल (146 mg/dL) थोड़े बढ़े हुए हैं, जिन पर डॉक्टर से सलाह लेना उपयोगी रहेगा।"
+            if is_hi
+            else "Ramesh, your Hemoglobin (14.2 g/dL) and Thyroid TSH (2.8 mIU/L) are healthy and within range. "
+            "Your 3-month blood sugar (HbA1c at 7.2%) and LDL cholesterol (146 mg/dL) are elevated and deserve a calm follow-up with your doctor."
+        ),
+        "clinical_metrics": [
             {
-                "allowed": True,
-                "remaining_report": RATE_LIMIT_CONFIG["per_report"]["max"] - report_count - 1,
-                "remaining_global": RATE_LIMIT_CONFIG["global"]["max"] - global_count - 1,
+                "label": "HbA1c",
+                "status": "red",
+                "value_badge": "7.2 %",
+                "description": (
+                    "पिछले 3 महीनों की औसत शुगर थोड़ी अधिक है।"
+                    if is_hi
+                    else "Your 3-month average blood sugar is above the normal 4.0–5.6% range."
+                ),
             },
-            status_code=200,
-        )
+            {
+                "label": "LDL Cholesterol",
+                "status": "yellow",
+                "value_badge": "146 mg/dL",
+                "description": (
+                    "बैड कोलेस्ट्रॉल सीमा से ऊपर है; हरी सब्जियां और हल्की सैर मदद करेगी।"
+                    if is_hi
+                    else "Borderline-elevated cholesterol; adding leafy greens and daily walks helps lower it."
+                ),
+            },
+            {
+                "label": "Fasting Blood Sugar",
+                "status": "yellow",
+                "value_badge": "118 mg/dL",
+                "description": (
+                    "खाली पेट शुगर हल्की बढ़ी हुई (प्री-डायबिटिक सीमा) है।"
+                    if is_hi
+                    else "Slightly above the 70–100 mg/dL fasting baseline."
+                ),
+            },
+            {
+                "label": "Hemoglobin",
+                "status": "green",
+                "value_badge": "14.2 g/dL",
+                "description": (
+                    "खून की ताकत और ऑक्सीजन क्षमता बिल्कुल सामान्य है।"
+                    if is_hi
+                    else "Healthy oxygen-carrying blood strength for your age."
+                ),
+            },
+            {
+                "label": "TSH",
+                "status": "green",
+                "value_badge": "2.8 mIU/L",
+                "description": (
+                    "थायरॉइड स्तर सामान्य और संतुलित है।"
+                    if is_hi
+                    else "Thyroid hormone balance is steady and normal."
+                ),
+            },
+            {
+                "label": "Vitamin D",
+                "status": "yellow",
+                "value_badge": "22 ng/mL",
+                "description": (
+                    "विटामिन डी थोड़ा कम है; सुबह की हल्की धूप फायदेमंद रहेगी।"
+                    if is_hi
+                    else "Mildly insufficient; morning sunlight or a doctor-guided supplement can help."
+                ),
+            },
+        ],
+        "urgent_action": {
+            "title": "डॉक्टर से शुगर और कोलेस्ट्रॉल पर बात करें" if is_hi else "Review HbA1c & LDL with your doctor",
+            "description": (
+                "अपनी अगली विजिट में HbA1c (7.2%) और LDL (146 mg/dL) साझा करें।"
+                if is_hi
+                else "Share your HbA1c (7.2%) and LDL (146 mg/dL) at your next routine checkup for tailored diet or medication guidance."
+            ),
+        },
+        "ai_insight": (
+            "HbA1c (7.2%) मुख्य बिंदु है जिस पर ध्यान देना चाहिए।"
+            if is_hi
+            else "HbA1c at 7.2% is the primary marker to address alongside borderline LDL cholesterol."
+        ),
+        "key_focus": (
+            "भोजन के बाद 15 मिनट की सैर शुरू करें और डॉक्टर से मिलें।"
+            if is_hi
+            else "Schedule a routine doctor review and aim for a gentle 15-minute walk after meals."
+        ),
+    }
+    return normalize_summary_payload(raw_summary, sample_raw_text, language=language)
 
-    report_requests = RATE_LIMIT_STATE["report_asks"].get(report_id, [])
-    first_request_time = report_requests[0][0] if report_requests else current_time
-    retry_after = max(1, int(window - (current_time - first_request_time)))
+
+@app.post("/demo-report")
+def create_demo_report(request: Request, payload: DemoReportRequest = Body(default_factory=DemoReportRequest)):
+    """Seed a realistic multi-page sample lab report for instant live exploration."""
+    user = _get_optional_user(request)
+    user_id = user["id"] if user else None
+    language = payload.language if payload.language in Config.LANGUAGE_CONFIG else "en"
+    report_id = f"demo-{uuid.uuid4().hex[:8]}"
+    sample_raw_text = _build_demo_raw_text()
+    summary_data = _build_demo_summary(language, sample_raw_text)
+
+    REPORT_CONTEXTS[report_id] = {
+        "ready": True,
+        "status": "Complete",
+        "raw_text": sample_raw_text,
+        "summary_data": summary_data,
+        "language": language,
+        "pi_doc_id": None,
+        "audio_url": None,
+        "user_id": user_id,
+        "filename": "Sample_Clinical_Report.pdf",
+        "translations": {language: summary_data},
+    }
+    save_session(
+        report_id,
+        summary_data,
+        language,
+        pi_doc_id=None,
+        audio_url=None,
+        raw_text=sample_raw_text,
+        user_id=user_id,
+        filename="Sample_Clinical_Report.pdf",
+    )
 
     return JSONResponse(
         {
-            "allowed": False,
-            "reason": "rate_limited",
-            "report_remaining": 0,
-            "global_remaining": max(0, RATE_LIMIT_CONFIG["global"]["max"] - global_count),
-            "retry_after": retry_after,
+            "reportId": report_id,
+            "ready": True,
+            "status": "Complete",
+            "data": summary_data,
+            "audioUrl": None,
+            "language": language,
         },
-        status_code=429,
+        status_code=200,
+    )
+
+
+@app.post("/translate-report")
+def translate_report(request: Request, payload: TranslateReportRequest = Body(...)):
+    """Translate an existing report summary between English and Hindi with caching."""
+    report_id = payload.reportId
+    target_lang = payload.language if payload.language in Config.LANGUAGE_CONFIG else "en"
+
+    if report_id not in REPORT_CONTEXTS:
+        session_data = get_session(report_id)
+        if session_data:
+            REPORT_CONTEXTS[report_id] = session_data
+        else:
+            return JSONResponse({"error": "Report not found"}, status_code=404)
+
+    ctx = REPORT_CONTEXTS[report_id]
+    if not _can_access_report(ctx, _get_optional_user(request)):
+        return JSONResponse({"error": "Access denied"}, status_code=403)
+    orig_summary = ctx.get("summary_data") or {}
+    orig_lang = ctx.get("language", "en")
+    translations = ctx.setdefault("translations", {})
+
+    if target_lang in translations:
+        translated_data = translations[target_lang]
+    elif report_id.startswith("demo-"):
+        translated_data = _build_demo_summary(target_lang, ctx.get("raw_text") or _build_demo_raw_text())
+        translations[target_lang] = translated_data
+    else:
+        translated_data = translate_summary_payload(orig_summary, target_lang)
+        # Only cache if translation actually changed the narrative when switching languages
+        if target_lang == orig_lang or translated_data.get("narrative_summary") != orig_summary.get("narrative_summary"):
+            translations[target_lang] = translated_data
+
+    return JSONResponse(
+        {
+            "reportId": report_id,
+            "ready": True,
+            "data": translated_data,
+            "audioUrl": None,
+            "language": target_lang,
+        },
+        status_code=200,
     )
 
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", 5000))
+    port = int(os.getenv("PORT", 5055))
     logger.info(f"Medilo Aurora FastAPI Server Starting on Port {port}...")
     logger.info("API Rate Limiting enabled - 10 questions/minute per report")
     uvicorn.run("app:app", host="127.0.0.1", port=port, reload=True)
