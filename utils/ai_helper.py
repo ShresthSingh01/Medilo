@@ -15,6 +15,14 @@ from config import Config
 from utils.pageindex_store import chat_with_report, lookup_kb
 from utils.rag_retriever import retrieve_relevant_chunks_with_sources
 from utils.rate_limiter import acquire_api_slot, get_rate_limit_status, reset_rate_limits
+from utils.report_parser import (
+    extract_numeric_reading,
+    find_kb_entry,
+    parse_lab_rows,
+    parse_patient_info,
+    scale_value_for_range,
+    units_compatible,
+)
 
 logger = logging.getLogger("Medilo.AI")
 
@@ -81,13 +89,17 @@ except Exception as e:
 SYSTEM_PROMPT = """You are Medilo, a compassionate medical report technician for seniors. 
 Goal: Analyze the medical report and output a structured JSON object that is extremely easy for a 70-year-old to understand.
 Tone: Warm, respectful, clear, and reassuring. Address the patient directly.
+CRITICAL ACCURACY RULES:
+- Extract EVERY lab test/biomarker present in the report (do not omit any test).
+- Copy each measured value and unit verbatim from the RESULT column (never copy the reference range as the measured value).
+- Copy patient_info (name, age, gender, centre, date, report_no) accurately from the report header.
 
 JSON Structure:
 {
   "patient_info": {"name": "...", "age": "...", "gender": "...", "centre": "...", "date": "...", "report_no": "..."},
   "narrative_summary": "Friendly 2-3 sentence explanation of overall health in simple language. Explicitly state each key reading and what the healthy/normal range should be.",
   "clinical_metrics": [
-    {"label": "...", "status": "red|orange|green", "value_badge": "Value + Range", "description": "1-2 simple sentences explaining what this test checks, what your reading is, and how much it should normally be."}
+    {"label": "...", "status": "red|yellow|green", "value_badge": "Exact Value + Unit", "description": "1-2 simple sentences explaining what this test checks, what your reading is, and how much it should normally be."}
   ],
   "urgent_action": {"title": "...", "description": "..."},
   "ai_insight": "1 concise sentence on the most important finding.",
@@ -104,8 +116,8 @@ RULES:
 5. If information is missing from BOTH the report and your knowledge, kindly advise checking with their physician.
 6. Language: Respond in natural conversational English or respectful conversational Hindi matching the requested language."""
 
-MAX_INPUT_CHARS = 10000
-LOCAL_MAX_INPUT_CHARS = 2200
+MAX_INPUT_CHARS = 24000
+LOCAL_MAX_INPUT_CHARS = 3200
 REQUEST_TIMEOUT = 10  # seconds - abort request if not responding
 FOLLOW_UP_MODELS = Config.OPENROUTER_FOLLOWUP_MODELS
 SUMMARY_MODELS = Config.OPENROUTER_SUMMARY_MODELS
@@ -122,7 +134,7 @@ def _get_gemini_client():
 _GEMINI_SKIP_UNTIL = 0.0
 
 
-def _generate_with_gemini(prompt_text, model_name=None, max_tokens=1000):
+def _generate_with_gemini(prompt_text, model_name=None, max_tokens=1000, json_mode=False):
     """Generate content using Google Gemini REST API via httpx with fallback model support."""
     global API_USAGE, _GEMINI_SKIP_UNTIL
     if time.time() < _GEMINI_SKIP_UNTIL:
@@ -144,9 +156,13 @@ def _generate_with_gemini(prompt_text, model_name=None, max_tokens=1000):
         if m and m not in candidates:
             candidates.append(m)
 
+    gen_cfg = {"maxOutputTokens": max_tokens, "temperature": 0.1 if json_mode else 0.2}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
+
     payload = {
         "contents": [{"parts": [{"text": prompt_text}]}],
-        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2},
+        "generationConfig": gen_cfg,
     }
 
     last_err = "Gemini request failed"
@@ -270,30 +286,7 @@ def _clean_json_string(text):
 
 def _find_kb_entry(label: str) -> dict | None:
     """Find best-matching biomarkers.json entry, preferring exact and longest alias matches."""
-    lowered = (label or "").strip().lower()
-    if not lowered:
-        return None
-
-    best_entry = None
-    best_len = 0
-
-    for b in BIOMARKERS_KB:
-        marker = (b.get("marker") or "").lower()
-        if marker == lowered:
-            return b
-        if marker and marker in lowered and len(marker) > best_len:
-            best_entry = b
-            best_len = len(marker)
-        for alias in b.get("aliases", []):
-            a = alias.lower()
-            if a == lowered:
-                return b
-            if len(a) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", lowered):
-                if len(a) > best_len:
-                    best_entry = b
-                    best_len = len(a)
-
-    return best_entry
+    return find_kb_entry(label, BIOMARKERS_KB)
 
 
 def _canonical_metric_key(label):
@@ -336,11 +329,11 @@ def _normalize_status(raw_status: str) -> str:
     return "yellow"
 
 
-def _matches_range_expr(val: float, expr: str) -> bool:
-    """Check whether a numeric value satisfies a simple threshold/range expression."""
-    if not expr:
+def _matches_single_range_expr(val: float, clause: str) -> bool:
+    """Evaluate a single numeric threshold or interval clause."""
+    cleaned = clause.replace(",", "").strip()
+    if not cleaned:
         return False
-    cleaned = expr.replace(",", "").strip()
     # Range: e.g., 4.0-5.6 or 70 - 100
     range_match = re.search(r"(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)", cleaned)
     if range_match:
@@ -348,38 +341,80 @@ def _matches_range_expr(val: float, expr: str) -> bool:
         if lo <= hi:
             return lo <= val <= hi
     # Upper bound: < X or <= X
-    lt_match = re.search(r"<\s*=?\s*(\d+(?:\.\d+)?)", cleaned)
+    lt_match = re.search(r"(<=|<)\s*(\d+(?:\.\d+)?)", cleaned)
     if lt_match:
-        bound = float(lt_match.group(1))
-        return val <= bound if "<=" in cleaned else val < bound
+        bound = float(lt_match.group(2))
+        return val <= bound if lt_match.group(1) == "<=" else val < bound
     # Lower bound: > X or >= X
-    gt_match = re.search(r">\s*=?\s*(\d+(?:\.\d+)?)", cleaned)
+    gt_match = re.search(r"(>=|>)\s*(\d+(?:\.\d+)?)", cleaned)
     if gt_match:
-        bound = float(gt_match.group(1))
-        return val >= bound if ">=" in cleaned else val > bound
+        bound = float(gt_match.group(2))
+        return val >= bound if gt_match.group(1) == ">=" else val > bound
     return False
+
+
+def _matches_range_expr(val: float, expr: str) -> bool:
+    """Check whether a numeric value satisfies a threshold/range expression (including 'or' clauses)."""
+    if not expr:
+        return False
+    clauses = re.split(r"\s+(?:or|OR)\s+|;", str(expr))
+    return any(_matches_single_range_expr(val, c) for c in clauses if c.strip())
+
+
+def _extract_report_ref_from_snippet(metric: dict) -> str | None:
+    if metric.get("report_ref_range"):
+        return str(metric["report_ref_range"]).strip()
+    snippet = str(metric.get("source_snippet") or "").strip()
+    if "|" in snippet:
+        parts = [p.strip() for p in snippet.split("|") if p.strip()]
+        for seg in reversed(parts[1:]):
+            if re.search(r"\d+(?:,\d{3})*(?:\.\d+)?\s*[-–to]+\s*\d+|[<>]=?\s*\d+", seg):
+                cleaned = re.sub(
+                    r"^(?:normal|ref(?:erence)?\s*(?:range|interval)?|biological\s*ref(?:erence)?\s*interval|target)\s*[:\-]?\s*",
+                    "",
+                    seg,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if cleaned:
+                    return cleaned
+    return None
 
 
 def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "en") -> dict:
     """
     Ground biomarker status and attach reference_range, signal_reason, and senior_tip
-    using knowledge_base/biomarkers.json when a numeric value is present.
+    using report-printed reference ranges and knowledge_base/biomarkers.json.
     """
     entry = _find_kb_entry(metric.get("label", ""))
     value_badge = str(metric.get("value_badge") or "")
-    nums = re.findall(r"\d+(?:\.\d+)?", value_badge.replace(",", ""))
-    val = float(nums[0]) if nums else None
-    if val is not None and re.search(r"\blakhs?\b", value_badge, re.IGNORECASE):
-        val *= 100000.0
+    val, val_unit, _ = extract_numeric_reading(value_badge)
+    report_ref = _extract_report_ref_from_snippet(metric)
     is_hi = language == "hi"
 
     if not entry:
-        snippet = str(metric.get("source_snippet") or "")
-        inline_range = re.search(r"(\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?(?:\s*[a-zA-Z/%]+)?)", snippet)
+        updated_status = metric["status"]
+        signal_reason = None
+        if val is not None and report_ref and units_compatible(val_unit, report_ref):
+            cmp_val = scale_value_for_range(val, val_unit, report_ref)
+            if _matches_range_expr(cmp_val, report_ref):
+                updated_status = "green"
+                signal_reason = (
+                    f"{val:g} रिपोर्ट की सामान्य सीमा के भीतर है ({report_ref})"
+                    if is_hi
+                    else f"{val:g} is within report reference range ({report_ref})"
+                )
+            else:
+                updated_status = "red"
+                signal_reason = (
+                    f"{val:g} रिपोर्ट की सामान्य सीमा से बाहर है ({report_ref})"
+                    if is_hi
+                    else f"{val:g} is outside report reference range ({report_ref})"
+                )
         return {
             **metric,
-            "reference_range": inline_range.group(1) if inline_range else None,
-            "signal_reason": None,
+            "status": updated_status,
+            "reference_range": report_ref,
+            "signal_reason": signal_reason,
             "senior_tip": None,
             "urgency_triggered": False,
             "urgency_threshold": None,
@@ -387,7 +422,8 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
 
     normal_expr = str(entry.get("normal_range") or "")
     # Handle gender-specific normal ranges (e.g., Hemoglobin Male/Female)
-    if "male" in normal_expr.lower() and "female" in normal_expr.lower():
+    is_gender_split = "male" in normal_expr.lower() and "female" in normal_expr.lower()
+    if is_gender_split:
         g = (gender or "").strip().lower()
         if g.startswith("f"):
             m = re.search(r"(\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?[^,;]*female[^,;]*|female[^:]*:\s*\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?)", normal_expr, re.IGNORECASE)
@@ -406,12 +442,13 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
     urgency_triggered = False
     matched_urgency_threshold = None
 
-    if val is not None:
+    if val is not None and units_compatible(val_unit, normal_expr):
+        kb_val = scale_value_for_range(val, val_unit, normal_expr)
         urgency_expr = str(entry.get("urgency_threshold") or "")
         abnormal_expr = str(entry.get("abnormal") or "")
         borderline_expr = str(entry.get("borderline") or "")
 
-        if urgency_expr and _matches_range_expr(val, urgency_expr):
+        if urgency_expr and _matches_range_expr(kb_val, urgency_expr):
             updated_status = "red"
             urgency_triggered = True
             matched_urgency_threshold = urgency_expr
@@ -420,27 +457,47 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
                 if is_hi
                 else f"{val:g} reaches urgent threshold ({urgency_expr})"
             )
-        elif abnormal_expr and _matches_range_expr(val, abnormal_expr):
+        elif abnormal_expr and _matches_range_expr(kb_val, abnormal_expr):
             updated_status = "red"
             signal_reason = (
                 f"{val:g} असामान्य सीमा में है ({abnormal_expr})"
                 if is_hi
                 else f"{val:g} is in abnormal range ({abnormal_expr})"
             )
-        elif borderline_expr and _matches_range_expr(val, borderline_expr):
-            updated_status = "yellow"
-            signal_reason = (
-                f"{val:g} सीमा के पास (बॉर्डरलाइन) है ({borderline_expr})"
-                if is_hi
-                else f"{val:g} is borderline ({borderline_expr})"
-            )
-        elif normal_expr and _matches_range_expr(val, normal_expr):
+        elif normal_expr and _matches_range_expr(kb_val, normal_expr):
             updated_status = "green"
             signal_reason = (
                 f"{val:g} सामान्य सीमा के भीतर है ({entry.get('normal_range')})"
                 if is_hi
                 else f"{val:g} is within normal range ({entry.get('normal_range')})"
             )
+        elif borderline_expr and _matches_range_expr(kb_val, borderline_expr):
+            updated_status = "yellow"
+            signal_reason = (
+                f"{val:g} सीमा के पास (बॉर्डरलाइन) है ({borderline_expr})"
+                if is_hi
+                else f"{val:g} is borderline ({borderline_expr})"
+            )
+        elif is_gender_split:
+            # E.g. Male Hemoglobin 12.6 g/dL (below 13.5-17.5 normal, above 11.0 abnormal)
+            updated_status = "yellow"
+            signal_reason = (
+                f"{val:g} सामान्य सीमा के पास है ({normal_expr})"
+                if is_hi
+                else f"{val:g} is below expected male range ({normal_expr})"
+            )
+
+        # Cross-check against report's own printed reference range if unit-compatible
+        if report_ref and units_compatible(val_unit, report_ref):
+            rep_val = scale_value_for_range(val, val_unit, report_ref)
+            in_report_ref = _matches_range_expr(rep_val, report_ref)
+            if updated_status == "green" and not in_report_ref:
+                updated_status = "yellow"
+                signal_reason = (
+                    f"{val:g} रिपोर्ट में दी गई सामान्य सीमा ({report_ref}) से बाहर है"
+                    if is_hi
+                    else f"{val:g} falls outside report reference range ({report_ref})"
+                )
 
     marker_name = entry.get("marker", "")
     senior_tip = SENIOR_TIPS_HI.get(marker_name) if is_hi else entry.get("senior_tip")
@@ -555,9 +612,11 @@ def verify_metrics_against_source(metrics: list[dict], report_text: str) -> list
     verified_metrics = []
     for metric in metrics:
         value_badge = str(metric.get("value_badge") or "")
+        val_num, _, _ = extract_numeric_reading(value_badge)
         numbers = re.findall(r"\d+(?:\.\d+)?", value_badge.replace(",", ""))
-        # Prioritize measured value (first number) over reference-range numbers in value_badge
-        primary_numbers = numbers[:1] if numbers else []
+        primary_numbers = [f"{val_num:g}"] if val_num is not None else (numbers[:1] if numbers else [])
+        if numbers and numbers[0] not in primary_numbers:
+            primary_numbers.insert(0, numbers[0])
 
         label_str = str(metric.get("label", ""))
         label_tokens = {
@@ -578,13 +637,28 @@ def verify_metrics_against_source(metrics: list[dict], report_text: str) -> list
         for num in primary_numbers:
             num_pattern = re.compile(rf"(?<!\d){re.escape(num)}(?!\d)")
             for page_num, line in page_lines:
-                if not num_pattern.search(line.replace(",", "")):
-                    continue
                 lower_line = line.lower()
                 label_hits = sum(
                     1 for tok in label_tokens
                     if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", lower_line)
                 )
+                if label_hits == 0:
+                    continue
+
+                # Prefer checking the value cell (not parenthetical qualifiers or Normal/Ref columns)
+                search_target = re.sub(r"\([^)]*\)", " ", line)
+                if "|" in search_target:
+                    segs = [s.strip() for s in search_target.split("|") if s.strip()]
+                    non_ref_segs = [
+                        s for s in segs[1:]
+                        if not re.match(r"^(?:normal|ref|biological\s*ref|target)\s*[:\-]", s, re.IGNORECASE)
+                        and not re.search(r"\d+\s*[-–]\s*\d+", s)
+                    ]
+                    search_target = " | ".join(non_ref_segs) if non_ref_segs else " | ".join(segs[1:])
+
+                if not num_pattern.search(search_target.replace(",", "")):
+                    continue
+
                 score = 1 + (label_hits * 2)
                 if score > best_score:
                     best_score = score
@@ -605,20 +679,156 @@ def verify_metrics_against_source(metrics: list[dict], report_text: str) -> list
     return verified_metrics
 
 
-def normalize_summary_payload(summary_data, report_text="", language="en"):
-    """Ensures AI output matches expected UI schema, verifies values, and grounds signals."""
+def _reconcile_patient_info(raw_p_info: dict, parsed_p_info: dict, redact_pii: bool = False) -> dict:
+    """Fill missing or inaccurate LLM patient_info fields from deterministic source parsing."""
+    p_in = raw_p_info if isinstance(raw_p_info, dict) else {}
+
+    def _is_generic(val: str | None, generics: tuple[str, ...]) -> bool:
+        s = str(val or "").strip()
+        return (not s) or s.lower() in generics
+
+    name = str(p_in.get("name") or "").strip()
+    if redact_pii or parsed_p_info.get("name") == "[REDACTED]":
+        name = "[REDACTED]"
+    elif _is_generic(name, ("valued patient", "n/a", "unknown", "patient")):
+        name = parsed_p_info.get("name") or "Valued Patient"
+
+    age = str(p_in.get("age") or "").strip()
+    if parsed_p_info.get("age") and parsed_p_info["age"] != "N/A":
+        if _is_generic(age, ("n/a", "unknown")) or not re.search(r"\d+", age):
+            age = parsed_p_info["age"]
+    elif not age:
+        age = "N/A"
+
+    gender = str(p_in.get("gender") or "").strip()
+    if parsed_p_info.get("gender") and parsed_p_info["gender"] != "N/A":
+        if _is_generic(gender, ("n/a", "unknown")) or gender.lower() != parsed_p_info["gender"].lower():
+            gender = parsed_p_info["gender"]
+    elif not gender:
+        gender = "N/A"
+
+    centre = str(p_in.get("centre") or "").strip()
+    if _is_generic(centre, ("diagnostic center", "n/a", "unknown")) and parsed_p_info.get("centre") not in (None, "Diagnostic Center"):
+        centre = parsed_p_info["centre"]
+    elif not centre:
+        centre = parsed_p_info.get("centre") or "Diagnostic Center"
+
+    date = str(p_in.get("date") or "").strip()
+    if _is_generic(date, ("today", "n/a", "unknown")) and parsed_p_info.get("date") not in (None, "Today"):
+        date = parsed_p_info["date"]
+    elif not date:
+        date = parsed_p_info.get("date") or "Today"
+
+    report_no = str(p_in.get("report_no") or "").strip()
+    if redact_pii or parsed_p_info.get("report_no") == "[REDACTED]":
+        report_no = "[REDACTED]"
+    elif _is_generic(report_no, ("new", "n/a", "unknown")) and parsed_p_info.get("report_no") not in (None, "NEW"):
+        report_no = parsed_p_info["report_no"]
+    elif not report_no:
+        report_no = parsed_p_info.get("report_no") or "NEW"
+
+    return {
+        "name": name,
+        "age": age,
+        "gender": gender,
+        "centre": centre,
+        "date": date,
+        "report_no": report_no,
+    }
+
+
+def normalize_summary_payload(summary_data, report_text="", language="en", redact_pii: bool = False):
+    """Ensures AI output matches expected UI schema, reconciles values against source rows, and grounds signals."""
     payload = summary_data if isinstance(summary_data, dict) else {}
-    patient_info = payload.get("patient_info", {})
+    parsed_patient = parse_patient_info(report_text) if report_text else {}
+    patient_info = _reconcile_patient_info(payload.get("patient_info", {}), parsed_patient, redact_pii=redact_pii)
     gender = str(patient_info.get("gender") or "")
+
+    parsed_rows = parse_lab_rows(report_text, BIOMARKERS_KB) if report_text else []
+    row_by_key: dict[str, dict] = {}
+    for r in parsed_rows:
+        r_key = _canonical_metric_key(r["label"]).lower()
+        row_by_key.setdefault(r_key, r)
+
     metrics = []
-    
+    covered_keys: set[str] = set()
+
     for item in payload.get("clinical_metrics", []):
         raw_label = item.get("label", "Health Marker")
+        disp_label = _display_metric_label(raw_label)
+        canon_key = _canonical_metric_key(disp_label).lower()
+        value_badge = str(item.get("value_badge") or item.get("value", "N/A"))
+        desc = str(item.get("description") or "Analyzed value.")
+
+        matched_row = row_by_key.get(canon_key)
+        if not matched_row and canon_key:
+            # Fuzzy token overlap fallback for non-KB marker names
+            disp_toks = {t for t in re.split(r"[^a-z0-9]+", disp_label.lower()) if len(t) >= 2}
+            for rk, rv in row_by_key.items():
+                r_toks = {t for t in re.split(r"[^a-z0-9]+", rk) if len(t) >= 2}
+                if disp_toks and (disp_toks <= r_toks or r_toks <= disp_toks):
+                    matched_row = rv
+                    canon_key = rk
+                    break
+
+        extra_fields: dict = {}
+        if matched_row:
+            covered_keys.add(canon_key)
+            llm_val, llm_unit, _ = extract_numeric_reading(value_badge)
+            src_val = matched_row.get("value_num")
+            src_unit = matched_row.get("unit") or ""
+            # Correct mismatched/hallucinated value or unit against exact source row
+            if src_val is not None:
+                val_mismatch = (llm_val is None) or (abs(llm_val - src_val) > 1e-6)
+                unit_mismatch = bool(src_unit and llm_unit and not units_compatible(llm_unit, src_unit))
+                if val_mismatch or unit_mismatch:
+                    value_badge = matched_row["value_badge"]
+                    kb_m = matched_row.get("kb_entry")
+                    if kb_m and language != "hi":
+                        desc = str(kb_m.get("plain_english") or f"Your report shows {disp_label} at {value_badge}.")
+                    elif language == "hi":
+                        desc = f"रिपोर्ट में {disp_label} का मान {value_badge} पाया गया।"
+                    else:
+                        desc = f"Your report shows {disp_label} at {value_badge}."
+            if matched_row.get("report_ref_range"):
+                extra_fields["report_ref_range"] = matched_row["report_ref_range"]
+
         metrics.append({
-            "label": _display_metric_label(raw_label),
+            "label": disp_label,
             "status": _normalize_status(item.get("status", "green")),
-            "value_badge": item.get("value_badge") or item.get("value", "N/A"),
-            "description": item.get("description", "Analyzed value.")
+            "value_badge": value_badge,
+            "description": desc,
+            **extra_fields,
+        })
+
+    # Append any source biomarkers that the LLM omitted
+    is_hi = language == "hi"
+    for rk, row in row_by_key.items():
+        if rk in covered_keys:
+            continue
+        kb_entry = row.get("kb_entry")
+        label = row["label"]
+        val_badge = row["value_badge"]
+        report_ref = row.get("report_ref_range")
+        if kb_entry:
+            desc = (
+                f"रिपोर्ट में {label} का मान {val_badge} पाया गया।"
+                if is_hi
+                else str(kb_entry.get("plain_english") or f"Your report shows {label} at {val_badge}.")
+            )
+        else:
+            ref_hint = f" (सामान्य सीमा: {report_ref})" if (is_hi and report_ref) else (f" (Reference range: {report_ref})" if report_ref else "")
+            desc = (
+                f"रिपोर्ट में {label} का मान {val_badge} दर्ज है{ref_hint}।"
+                if is_hi
+                else f"Your report lists {label} at {val_badge}{ref_hint}."
+            )
+        metrics.append({
+            "label": label,
+            "status": "green",
+            "value_badge": val_badge,
+            "description": desc,
+            **({"report_ref_range": report_ref} if report_ref else {}),
         })
 
     metrics = verify_metrics_against_source(metrics, report_text)
@@ -628,16 +838,8 @@ def normalize_summary_payload(summary_data, report_text="", language="en"):
     default_insight = "रिपोर्ट विश्लेषण पूरा हुआ।" if language == "hi" else "Report analysis complete."
     default_focus = "मुख्य मापदंडों की जांच करें।" if language == "hi" else "Review flagged metrics below."
 
-    patient_info = payload.get("patient_info", {})
     return {
-        "patient_info": {
-            "name": patient_info.get("name", "Valued Patient"),
-            "age": patient_info.get("age", "N/A"),
-            "gender": patient_info.get("gender", "N/A"),
-            "centre": patient_info.get("centre", "Diagnostic Center"),
-            "date": patient_info.get("date", "Today"),
-            "report_no": patient_info.get("report_no", "NEW"),
-        },
+        "patient_info": patient_info,
         "narrative_summary": payload.get("narrative_summary", "Report processed."),
         "clinical_metrics": metrics,
         "urgent_action": payload.get("urgent_action", {"title": "Advice", "description": "Review with doctor."}),
@@ -659,7 +861,7 @@ def simplify_medical_report(report_text, language='en', local_only: bool = False
         return "Error: No text provided."
 
     report_hash = hashlib.md5(report_text[:MAX_INPUT_CHARS].encode("utf-8")).hexdigest()[:16]
-    cache_lang_key = f"{language}:local" if local_only else language
+    cache_lang_key = f"v2:{language}:local" if local_only else f"v2:{language}"
     try:
         from utils.session_store import get_cached_response, cache_response
         cached = get_cached_response(report_hash, "__summary__", cache_lang_key, cache_type="summary")
@@ -692,8 +894,8 @@ def simplify_medical_report(report_text, language='en', local_only: bool = False
         return raw_out
 
     if not local_only:
-        # 1a. Try Gemini first (fastest cloud path)
-        text, err = _generate_with_gemini(prompt, max_tokens=2800)
+        # 1a. Try Gemini first (fastest cloud path) with JSON mode
+        text, err = _generate_with_gemini(prompt, max_tokens=4096, json_mode=True)
         if text:
             return _cache_and_return(_clean_json_string(text), "gemini_summary", Config.GEMINI_MODEL)
 
@@ -736,20 +938,20 @@ def simplify_medical_report(report_text, language='en', local_only: bool = False
             "AGE: <age>\n"
             "GENDER: <gender>\n"
             "SUMMARY: <2-3 short Hindi sentences summarizing overall health>\n"
-            "METRIC: <English metric name> | <green or yellow or red> | <value> | <1 short Hindi sentence>\n"
+            "METRIC: <English metric name> | <green or yellow or red> | <exact value + unit> | <1 short Hindi sentence>\n"
             "URGENT: <short Hindi title> | <1 short Hindi sentence>\n"
             "INSIGHT: <1 short Hindi sentence>\n"
             "FOCUS: <1 short Hindi sentence>"
         )
         local_user_prompt = (
-            f"Include 3-4 METRIC lines for the most important lab values. "
+            f"Include a METRIC line for every lab value found in the report. "
             f"Write SUMMARY, metric descriptions, URGENT, INSIGHT, and FOCUS in Hindi.\n\n"
             f"Report:\n{report_text[:LOCAL_MAX_INPUT_CHARS]}"
         )
         local_text, _ = _generate_with_local_qwen(
             hi_sys,
             local_user_prompt,
-            max_tokens=320,
+            max_tokens=700,
             json_mode=False,
         )
         if local_text:
@@ -758,24 +960,22 @@ def simplify_medical_report(report_text, language='en', local_only: bool = False
         local_user_prompt = (
             f"Language: {lang_instr}\n"
             f"Output ONLY valid JSON matching the schema. Keep narrative_summary to 2 short sentences "
-            f"and include the top 3-4 most important clinical_metrics with 1 very short sentence each. {lang_rule}\n\n"
+            f"and include every lab biomarker in clinical_metrics with exact value+unit and 1 short sentence each. {lang_rule}\n\n"
             f"Report:\n{report_text[:LOCAL_MAX_INPUT_CHARS]}"
         )
         local_text, _ = _generate_with_local_qwen(
             effective_system,
             local_user_prompt,
-            max_tokens=420,
-            json_mode=False,
+            max_tokens=900,
+            json_mode=True,
         )
         if local_text:
             return _cache_and_return(_clean_json_string(local_text), "local_qwen_summary", "qwen2.5-3b-instruct-q4_k_m")
 
-    if local_only:
-        from utils.privacy_helper import build_deterministic_local_summary
-        det = build_deterministic_local_summary(report_text, BIOMARKERS_KB, language=language)
-        return _cache_and_return(json.dumps(det, ensure_ascii=False), "local_deterministic", "biomarkers-kb")
-
-    return "Error: All models failed."
+    # Deterministic parser fallback (used in local_only OR when all cloud/local LLMs are unavailable)
+    from utils.privacy_helper import build_deterministic_local_summary
+    det = build_deterministic_local_summary(report_text, BIOMARKERS_KB, language=language)
+    return _cache_and_return(json.dumps(det, ensure_ascii=False), "local_deterministic", "biomarkers-kb")
 
 
 def _safe_extract_json(raw_text: str) -> dict:
