@@ -41,7 +41,18 @@ def test_sample_01_digital_lab_pdf_full_local_upload():
     rep = _request("GET", f"/report/{rid}")
     assert rep.status_code == 200
     data = rep.json()["data"]
-    assert len(data["clinical_metrics"]) >= 1
+    assert data["patient_info"]["age"] == "64 Yrs"
+    assert data["patient_info"]["gender"] == "Male"
+    by_label = {m["label"]: m for m in data["clinical_metrics"]}
+    assert len(by_label) == 12
+    assert by_label["HbA1c"]["value_badge"] == "7.4 %"
+    assert by_label["HbA1c"]["status"] == "red"
+    assert by_label["Vitamin D"]["value_badge"] == "18 ng/mL"
+    assert by_label["Vitamin D"]["status"] == "red"
+    assert by_label["Platelets"]["value_badge"] == "2.35 lakhs/cumm"
+    assert by_label["Platelets"]["status"] == "green"
+    assert by_label["Hemoglobin"]["value_badge"] == "13.8 g/dL"
+    assert by_label["Hemoglobin"]["status"] == "green"
     assert "critical_triage" in data
 
     src = _request("GET", f"/report/{rid}/sources")
@@ -57,6 +68,33 @@ def test_sample_02_scanned_lab_pdf_rapidocr_local_only():
     assert not extracted.startswith("Error:")
     assert "[Page 1]" in extracted
     assert len(extracted) > 50
+
+    with open(path, "rb") as f:
+        res = _request(
+            "POST",
+            "/upload",
+            files={"file": (os.path.basename(path), f.read(), "application/pdf")},
+            data={"language": "en", "localOnly": "true"},
+        )
+    assert res.status_code == 200
+    rid = res.json()["reportId"]
+    rep = _request("GET", f"/report/{rid}")
+    assert rep.status_code == 200
+    data = rep.json()["data"]
+    assert data["patient_info"]["age"] == "52 Yrs"
+    assert data["patient_info"]["gender"] == "Female"
+    by_label = {m["label"]: m for m in data["clinical_metrics"]}
+    assert len(by_label) == 5
+    assert by_label["Hemoglobin"]["value_badge"] == "10.4 g/dL"
+    assert by_label["Hemoglobin"]["status"] == "red"
+    assert by_label["TSH"]["value_badge"] == "6.8 mIU/L"
+    assert by_label["TSH"]["status"] == "yellow"
+    assert by_label["Vitamin B12"]["value_badge"] == "165 pg/mL"
+    assert by_label["Vitamin B12"]["status"] == "yellow"
+    assert by_label["Fasting Blood Sugar"]["value_badge"] == "94 mg/dL"
+    assert by_label["Fasting Blood Sugar"]["status"] == "green"
+    assert by_label["Total Cholesterol"]["value_badge"] == "188 mg/dL"
+    assert by_label["Total Cholesterol"]["status"] == "green"
 
 
 def test_sample_03_radiology_report_pdf_extraction_and_sources():
