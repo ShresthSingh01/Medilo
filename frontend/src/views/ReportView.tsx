@@ -1,10 +1,13 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import {
+  AlertOctagon,
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   FileText,
+  GitCompareArrows,
+  Lock,
   MessageSquare,
   Mic,
   Pause,
@@ -12,24 +15,43 @@ import {
   Send,
   Share2,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { askFollowup, deleteReport, generateVoice } from '../api/medilo';
+import {
+  askFollowup,
+  compareReports,
+  deleteReport,
+  generateVoice,
+  getUserHistory,
+} from '../api/medilo';
 import { ImagingScanPanel } from '../components/ImagingScanPanel';
 import { MagneticButton } from '../components/MagneticButton';
 import { ShareCardModal } from '../components/ShareCardModal';
+import { SourceDrawer } from '../components/SourceDrawer';
 import { TiltMetricCard } from '../components/TiltMetricCard';
 import { VoiceWaveform } from '../components/VoiceWaveform';
 import { getUiStrings } from '../i18n/translations';
-import { LANGUAGE_META, type ClinicalMetric, type FollowupEvidence, type Language, type ReportData } from '../types/medilo';
+import {
+  LANGUAGE_META,
+  type ClinicalMetric,
+  type CompareResponse,
+  type FollowupEvidence,
+  type HistoryItem,
+  type Language,
+  type PrivacyMode,
+  type ReportData,
+} from '../types/medilo';
 
 interface ReportViewProps {
   reportId: string;
   data: ReportData;
   audioUrl?: string | null;
   language: Language;
+  privacyMode?: PrivacyMode;
+  isSignedIn?: boolean;
   onLanguageChange?: (lang: Language) => Promise<void> | void;
   onReset: () => void;
   audio: {
@@ -123,12 +145,23 @@ export function ReportView({
   data,
   audioUrl,
   language,
+  privacyMode = 'standard',
+  isSignedIn = false,
   onLanguageChange,
   onReset,
   audio,
 }: ReportViewProps) {
   const ui = getUiStrings(language);
   const [shareOpen, setShareOpen] = useState(false);
+  const [sourceDrawer, setSourceDrawer] = useState<{
+    open: boolean;
+    page: number | null;
+    snippet: string | null;
+  }>({ open: false, page: null, snippet: null });
+  const [priorReports, setPriorReports] = useState<HistoryItem[]>([]);
+  const [compareTargetId, setCompareTargetId] = useState<string>('');
+  const [compareResult, setCompareResult] = useState<CompareResponse | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [translatingLang, setTranslatingLang] = useState<Language | null>(null);
@@ -170,6 +203,56 @@ export function ReportView({
     return s === statusFilter;
   });
 
+  const isLocalPrivacy = privacyMode === 'local_only';
+
+  useEffect(() => {
+    if (!isSignedIn || data.report_type === 'imaging') {
+      return;
+    }
+    let active = true;
+    getUserHistory()
+      .then((list) => {
+        if (!active) return;
+        const others = list.filter(
+          (item) => item.reportId !== reportId && item.reportType !== 'imaging' && item.metricCount > 0
+        );
+        setPriorReports(others);
+        if (others.length > 0) {
+          setCompareTargetId((prev) => prev || others[0].reportId);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isSignedIn, reportId, data.report_type]);
+
+  useEffect(() => {
+    if (!compareTargetId || compareTargetId === reportId) {
+      return;
+    }
+    let active = true;
+    compareReports(reportId, compareTargetId, language)
+      .then((res) => {
+        if (active) setCompareResult(res);
+      })
+      .catch(() => {
+        if (active) setCompareResult(null);
+      })
+      .finally(() => {
+        if (active) setCompareLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [reportId, compareTargetId, language]);
+
+  const visiblePriorReports = isSignedIn && data.report_type !== 'imaging' ? priorReports : [];
+  const activeCompareResult =
+    compareTargetId && compareTargetId !== reportId && compareResult?.currentReportId === reportId
+      ? compareResult
+      : null;
+
   const handlePlaySummary = async () => {
     audio.unlockAudio?.();
     if (audio.activeSourceId === 'summary') {
@@ -177,6 +260,10 @@ export function ReportView({
       return;
     }
     const summaryScript = buildSummaryDoctorScript(data, language);
+    if (isLocalPrivacy || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      audio.playAudio(null, 'summary', summaryScript, language);
+      return;
+    }
     const cachedUrl = summaryAudioCache[language] ?? (language === 'en' || audioUrl ? audioUrl : undefined);
     if (cachedUrl) {
       audio.playAudio(cachedUrl, 'summary', summaryScript, language);
@@ -203,8 +290,12 @@ export function ReportView({
       audio.togglePlayPause();
       return;
     }
-    const cachedUrl = metricAudioCache[cacheKey];
     const script = buildMetricDoctorScript(metric, language);
+    if (isLocalPrivacy || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      audio.playAudio(null, `metric-${idx}`, script, language);
+      return;
+    }
+    const cachedUrl = metricAudioCache[cacheKey];
     if (cachedUrl) {
       audio.playAudio(cachedUrl, `metric-${idx}`, script, language);
       return;
@@ -246,17 +337,21 @@ export function ReportView({
         ...prev,
         { id: msgId, role: 'assistant', text: answerText, audioUrl: res.audioUrl, evidence: res.evidence },
       ]);
-      // Synthesize voice asynchronously so answer text renders immediately
-      generateVoice(answerText, language)
-        .then((voiceRes) => {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === msgId ? { ...m, audioUrl: voiceRes.audioUrl } : m))
-          );
-          audio.playAudio(voiceRes.audioUrl, msgId, answerText, language);
-        })
-        .catch(() => {
-          audio.playAudio(null, msgId, answerText, language);
-        });
+      if (isLocalPrivacy || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        audio.playAudio(null, msgId, answerText, language);
+      } else {
+        // Synthesize voice asynchronously so answer text renders immediately
+        generateVoice(answerText, language)
+          .then((voiceRes) => {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === msgId ? { ...m, audioUrl: voiceRes.audioUrl } : m))
+            );
+            audio.playAudio(voiceRes.audioUrl, msgId, answerText, language);
+          })
+          .catch(() => {
+            audio.playAudio(null, msgId, answerText, language);
+          });
+      }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Assistant request failed.');
     } finally {
@@ -351,6 +446,53 @@ export function ReportView({
       transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
       className="mx-auto max-w-6xl space-y-8"
     >
+      {/* Critical Red-Flag Triage Escalation Banner */}
+      {data.critical_triage?.level === 'critical' && (
+        <div
+          role="alert"
+          className="rounded-2xl border-2 border-[#DC2626] bg-[#FEF2F2] p-5 text-[#7F1D1D] shadow-sm"
+        >
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+            <div className="flex items-start gap-3">
+              <AlertOctagon className="mt-0.5 h-6 w-6 shrink-0 text-[#DC2626]" />
+              <div className="space-y-1.5">
+                <h2 className="font-display text-lg font-bold text-[#991B1B]">
+                  {data.critical_triage.headline}
+                </h2>
+                <p className="text-base leading-relaxed">{data.critical_triage.guidance}</p>
+                {data.critical_triage.triggered_markers?.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {data.critical_triage.triggered_markers.map((tm) => (
+                      <span
+                        key={tm.label}
+                        className="rounded-full border border-[#FCA5A5] bg-white px-3 py-0.5 font-mono text-xs font-bold text-[#991B1B]"
+                      >
+                        {tm.label}: {tm.value_badge}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                audio.playAudio(
+                  null,
+                  'critical-triage',
+                  `${data.critical_triage?.headline}. ${data.critical_triage?.guidance}`,
+                  language
+                )
+              }
+              className="inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl bg-[#DC2626] px-4 py-2 text-xs font-bold text-white hover:bg-[#B91C1C]"
+            >
+              <Volume2 className="h-4 w-4" />
+              {language === 'hi' ? 'चेतावनी सुनें' : 'Hear Alert'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Medical Disclaimer Banner */}
       <div
         role="note"
@@ -383,6 +525,30 @@ export function ReportView({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {privacyMode !== 'standard' && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#059669]/30 bg-[#ecfdf5] px-3 py-1.5 text-xs font-bold text-[#065f46]">
+              {privacyMode === 'local_only' ? (
+                <Lock className="h-3.5 w-3.5" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              )}
+              {privacyMode === 'local_only'
+                ? language === 'hi'
+                  ? 'लोकल-ओनली'
+                  : 'Local-Only'
+                : language === 'hi'
+                  ? 'PII छिपाया गया'
+                  : 'PII Masked'}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setSourceDrawer({ open: true, page: 1, snippet: null })}
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-[#d0d5dd] bg-white px-4 py-2.5 text-sm font-bold text-[#0b0c0e] transition-colors hover:border-[#1f2de6] hover:text-[#1f2de6]"
+          >
+            <FileText className="h-4 w-4 text-[#1f2de6]" />
+            {language === 'hi' ? 'मूल पृष्ठ' : 'Source Pages'}
+          </button>
           {onLanguageChange && (
             <div
               role="group"
@@ -612,11 +778,105 @@ export function ReportView({
                 active={active}
                 language={language}
                 onClick={() => handleMetricClick(metric, idx)}
+                onInspectSource={(page, snippet) =>
+                  setSourceDrawer({ open: true, page, snippet })
+                }
               />
             );
           })}
         </div>
       </div>
+      )}
+
+      {/* Longitudinal Comparison ("What Changed?") */}
+      {visiblePriorReports.length > 0 && data.report_type !== 'imaging' && (
+        <div className="observatory-card space-y-4 rounded-2xl p-6 sm:p-8">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-3">
+              <GitCompareArrows className="h-6 w-6 text-[#1f2de6]" />
+              <div>
+                <h2 className="font-display text-2xl font-bold text-[#0b0c0e]">
+                  {language === 'hi' ? 'पिछली रिपोर्ट से तुलना (क्या बदला?)' : 'What Changed Since Your Prior Report'}
+                </h2>
+                <p className="text-sm text-[#5d6470]">
+                  {language === 'hi'
+                    ? 'समय के साथ सुधार या ध्यान देने योग्य बदलाव देखें।'
+                    : 'Compare canonical biomarkers against an earlier saved report.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={compareTargetId}
+                onChange={(e) => {
+                  setCompareLoading(true);
+                  setCompareTargetId(e.target.value);
+                }}
+                aria-label="Select prior report to compare"
+                className="min-h-[42px] rounded-xl border border-[#d0d5dd] bg-white px-3 text-xs font-semibold text-[#0b0c0e] focus:border-[#1f2de6]"
+              >
+                {visiblePriorReports.map((item) => (
+                  <option key={item.reportId} value={item.reportId}>
+                    {item.filename} ({item.createdAt ? item.createdAt.slice(0, 10) : ''})
+                  </option>
+                ))}
+              </select>
+              {activeCompareResult && (
+                <button
+                  type="button"
+                  onClick={() => audio.playAudio(null, 'compare-summary', activeCompareResult.summary, language)}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#1f2de6]/30 bg-[#eef2ff] px-3.5 text-xs font-bold text-[#1f2de6] hover:bg-[#dfe6ff]"
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  {language === 'hi' ? 'सुनें' : 'Listen'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {compareLoading && (
+            <p className="text-sm text-[#5d6470]">
+              {language === 'hi' ? 'तुलना तैयार की जा रही है...' : 'Comparing biomarker readings...'}
+            </p>
+          )}
+
+          {activeCompareResult && !compareLoading && (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-[#d0d5dd] bg-[#eef0f3] px-4 py-3 text-base font-medium text-[#0b0c0e]">
+                {activeCompareResult.summary}
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                {activeCompareResult.items.slice(0, 9).map((item) => {
+                  const badgeStyle =
+                    item.changeType === 'improved'
+                      ? 'border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]'
+                      : item.changeType === 'worsened'
+                        ? 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
+                        : 'border-[#d0d5dd] bg-[#f8fafc] text-[#5d6470]';
+                  return (
+                    <div
+                      key={item.marker}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[#d0d5dd] bg-white px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-bold text-[#0b0c0e]">{item.marker}</p>
+                        <p className="font-mono text-xs text-[#5d6470]">
+                          {item.previousValue || '—'} → {item.currentValue || '—'}
+                        </p>
+                      </div>
+                      <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${badgeStyle}`}>
+                        {item.delta !== null && item.delta !== undefined
+                          ? `${item.delta > 0 ? '+' : ''}${item.delta}`
+                          : item.changeType}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Talk to Report Co-Pilot */}
@@ -700,9 +960,17 @@ export function ReportView({
                     {msg.evidence.sources?.length > 0 && (
                       <div className="space-y-1">
                         {msg.evidence.sources.map((src, sIdx) => (
-                          <div
+                          <button
                             key={`${msg.id}-src-${sIdx}`}
-                            className="flex items-start gap-2 rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[11px] text-[#5d6470]"
+                            type="button"
+                            onClick={() =>
+                              setSourceDrawer({
+                                open: true,
+                                page: src.page ?? 1,
+                                snippet: src.snippet,
+                              })
+                            }
+                            className="flex w-full items-start gap-2 rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-left text-[11px] text-[#5d6470] transition-colors hover:border-[#1f2de6]"
                           >
                             <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#1f2de6]" />
                             <div>
@@ -713,7 +981,7 @@ export function ReportView({
                               )}
                               <span className="font-mono text-[#0b0c0e]">“{src.snippet}”</span>
                             </div>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     )}
@@ -779,6 +1047,15 @@ export function ReportView({
         reportId={reportId}
         data={data}
         language={language}
+      />
+
+      <SourceDrawer
+        open={sourceDrawer.open}
+        reportId={reportId}
+        initialPage={sourceDrawer.page}
+        highlightSnippet={sourceDrawer.snippet}
+        language={language}
+        onClose={() => setSourceDrawer((prev) => ({ ...prev, open: false }))}
       />
     </motion.section>
   );

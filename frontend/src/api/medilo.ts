@@ -1,18 +1,47 @@
 import type {
   AuthResponse,
   AuthUser,
+  CompareResponse,
   FollowupResponse,
   HistoryItem,
   Language,
   RateLimitResponse,
   ReportResponse,
+  ReportSourcesResponse,
   StatusResponse,
+  TrendsResponse,
   UploadResponse,
   VoiceResponse,
 } from '../types/medilo';
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api';
 const TOKEN_STORAGE_KEY = 'medilo_auth_token';
+const OFFLINE_REPORTS_KEY = 'medilo_offline_reports_v1';
+const OFFLINE_HISTORY_KEY = 'medilo_offline_history_v1';
+const OFFLINE_SOURCES_KEY = 'medilo_offline_sources_v1';
+
+function readStorageMap<T>(key: string): Record<string, T> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as Record<string, T>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStorageEntry<T>(key: string, id: string, value: T, maxEntries = 15): void {
+  try {
+    const map = readStorageMap<T>(key);
+    map[id] = value;
+    const keys = Object.keys(map);
+    if (keys.length > maxEntries) {
+      delete map[keys[0]];
+    }
+    window.localStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -44,10 +73,16 @@ async function parseJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
-export async function uploadReport(file: File, language: Language): Promise<UploadResponse> {
+export async function uploadReport(
+  file: File,
+  language: Language,
+  options?: { redactPii?: boolean; localOnly?: boolean }
+): Promise<UploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
   formData.append('language', language);
+  if (options?.redactPii) formData.append('redactPii', 'true');
+  if (options?.localOnly) formData.append('localOnly', 'true');
 
   const res = await fetch(`${API_BASE}/upload`, {
     method: 'POST',
@@ -74,14 +109,23 @@ export async function getReportStatus(reportId: string): Promise<StatusResponse>
 }
 
 export async function getReport(reportId: string): Promise<ReportResponse> {
-  const res = await fetch(`${API_BASE}/report/${encodeURIComponent(reportId)}`, {
-    headers: authHeaders(),
-  });
-  const data = await parseJson<ReportResponse>(res);
-  if (!res.ok && res.status !== 202) {
-    throw new Error(data.error || `Failed to load report (${res.status})`);
+  try {
+    const res = await fetch(`${API_BASE}/report/${encodeURIComponent(reportId)}`, {
+      headers: authHeaders(),
+    });
+    const data = await parseJson<ReportResponse>(res);
+    if (!res.ok && res.status !== 202) {
+      throw new Error(data.error || `Failed to load report (${res.status})`);
+    }
+    if (data.ready && data.data) {
+      writeStorageEntry<ReportResponse>(OFFLINE_REPORTS_KEY, reportId, data);
+    }
+    return data;
+  } catch (err) {
+    const cached = readStorageMap<ReportResponse>(OFFLINE_REPORTS_KEY)[reportId];
+    if (cached) return cached;
+    throw err;
   }
-  return data;
 }
 
 export async function checkRateLimit(reportId: string, question: string): Promise<RateLimitResponse> {
@@ -211,10 +255,69 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
 }
 
 export async function getUserHistory(): Promise<HistoryItem[]> {
-  const res = await fetch(`${API_BASE}/history`, { headers: authHeaders() });
-  if (!res.ok) {
-    throw new Error(`Failed to load history (${res.status})`);
+  try {
+    const res = await fetch(`${API_BASE}/history`, { headers: authHeaders() });
+    if (!res.ok) {
+      throw new Error(`Failed to load history (${res.status})`);
+    }
+    const data = await parseJson<{ items?: HistoryItem[] }>(res);
+    const items = data.items ?? [];
+    try {
+      window.localStorage.setItem(OFFLINE_HISTORY_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore storage errors
+    }
+    return items;
+  } catch (err) {
+    try {
+      const cached = window.localStorage.getItem(OFFLINE_HISTORY_KEY);
+      if (cached) return JSON.parse(cached) as HistoryItem[];
+    } catch {
+      // Ignore parse errors
+    }
+    throw err;
   }
-  const data = await parseJson<{ items?: HistoryItem[] }>(res);
-  return data.items ?? [];
+}
+
+export async function getReportSources(reportId: string): Promise<ReportSourcesResponse> {
+  try {
+    const res = await fetch(`${API_BASE}/report/${encodeURIComponent(reportId)}/sources`, {
+      headers: authHeaders(),
+    });
+    const data = await parseJson<ReportSourcesResponse & { error?: string }>(res);
+    if (!res.ok || data.error) {
+      throw new Error(data.error || `Failed to load source pages (${res.status})`);
+    }
+    writeStorageEntry<ReportSourcesResponse>(OFFLINE_SOURCES_KEY, reportId, data);
+    return data;
+  } catch (err) {
+    const cached = readStorageMap<ReportSourcesResponse>(OFFLINE_SOURCES_KEY)[reportId];
+    if (cached) return cached;
+    throw err;
+  }
+}
+
+export async function getUserTrends(): Promise<TrendsResponse> {
+  const res = await fetch(`${API_BASE}/trends`, { headers: authHeaders() });
+  const data = await parseJson<TrendsResponse & { error?: string }>(res);
+  if (!res.ok || data.error) {
+    throw new Error(data.error || `Failed to load biomarker trends (${res.status})`);
+  }
+  return data;
+}
+
+export async function compareReports(
+  currentId: string,
+  previousId: string,
+  language: Language
+): Promise<CompareResponse> {
+  const params = new URLSearchParams({ currentId, previousId, language });
+  const res = await fetch(`${API_BASE}/compare-reports?${params.toString()}`, {
+    headers: authHeaders(),
+  });
+  const data = await parseJson<CompareResponse & { error?: string }>(res);
+  if (!res.ok || data.error) {
+    throw new Error(data.error || `Failed to compare reports (${res.status})`);
+  }
+  return data;
 }

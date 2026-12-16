@@ -22,8 +22,11 @@ from utils.pdf_reader import extract_text_from_pdf, _extract_text_via_rapidocr
 from utils.imaging_helper import (
     analyze_medical_imaging,
     classify_image_input,
+    convert_dicom_series,
     convert_dicom_to_png,
 )
+from utils.privacy_helper import redact_medical_pii
+from utils.trends_helper import build_user_trends, compare_reports
 from utils.ai_helper import (
     simplify_medical_report,
     answer_followup_question,
@@ -45,6 +48,7 @@ from utils.session_store import (
     delete_session,
     cleanup_expired_cache,
     list_user_history,
+    list_user_sessions_full,
 )
 from utils.auth_helper import (
     register_user as auth_register_user,
@@ -98,6 +102,7 @@ class FollowupRequest(BaseModel):
     question: str = ""
     language: str = "en"
     includeVoice: bool = True
+    localOnly: Optional[bool] = None
 
 
 class VoiceRequest(BaseModel):
@@ -217,6 +222,38 @@ def health_endpoint():
     return JSONResponse({"status": "ok", "service": "Medilo API"}, status_code=200)
 
 
+@app.get("/manifest.webmanifest")
+def pwa_manifest():
+    path = os.path.join(FRONTEND_DIST_DIR, "manifest.webmanifest")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="application/manifest+json")
+    return JSONResponse({"error": "Not found"}, status_code=404)
+
+
+@app.get("/sw.js")
+def pwa_service_worker():
+    path = os.path.join(FRONTEND_DIST_DIR, "sw.js")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="application/javascript")
+    return JSONResponse({"error": "Not found"}, status_code=404)
+
+
+@app.get("/favicon.svg")
+def pwa_favicon():
+    path = os.path.join(FRONTEND_DIST_DIR, "favicon.svg")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="image/svg+xml")
+    return JSONResponse({"error": "Not found"}, status_code=404)
+
+
+@app.get("/icons.svg")
+def pwa_icons():
+    path = os.path.join(FRONTEND_DIST_DIR, "icons.svg")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="image/svg+xml")
+    return JSONResponse({"error": "Not found"}, status_code=404)
+
+
 @app.get("/")
 def health_check(request: Request):
     accept = (request.headers.get("accept") or "").lower()
@@ -265,6 +302,77 @@ def user_history_endpoint(request: Request):
     return JSONResponse({"items": items, "user": user}, status_code=200)
 
 
+@app.get("/trends")
+def user_trends_endpoint(request: Request):
+    user = _get_optional_user(request)
+    if not user:
+        return JSONResponse({"error": "Authentication required"}, status_code=401)
+    rows = list_user_sessions_full(user["id"])
+    return JSONResponse(build_user_trends(rows), status_code=200)
+
+
+@app.get("/compare-reports")
+def compare_reports_endpoint(
+    request: Request,
+    currentId: str,
+    previousId: str,
+    language: str = "en",
+):
+    user = _get_optional_user(request)
+    cur_ctx = REPORT_CONTEXTS.get(currentId) or get_session(currentId)
+    prev_ctx = REPORT_CONTEXTS.get(previousId) or get_session(previousId)
+    if not cur_ctx or not prev_ctx:
+        return JSONResponse({"error": "One or both reports were not found"}, status_code=404)
+    if not _can_access_report(cur_ctx, user) or not _can_access_report(prev_ctx, user):
+        return JSONResponse({"error": "Access denied"}, status_code=403)
+    cur_payload = {**cur_ctx, "report_id": currentId}
+    prev_payload = {**prev_ctx, "report_id": previousId}
+    return JSONResponse(compare_reports(cur_payload, prev_payload, language=language), status_code=200)
+
+
+def _parse_raw_text_pages(raw_text: str) -> list[dict]:
+    """Split raw_text with [Page N] markers into structured page objects for SourceDrawer."""
+    if not raw_text:
+        return []
+    pages: dict[int, list[str]] = {}
+    current_page = 1
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^\[Page\s+(\d+)\]$", line, re.IGNORECASE)
+        if m:
+            current_page = int(m.group(1))
+            pages.setdefault(current_page, [])
+            continue
+        pages.setdefault(current_page, []).append(line)
+    return [{"page": p, "lines": pages[p]} for p in sorted(pages) if pages[p]]
+
+
+@app.get("/report/{report_id}/sources")
+def get_report_sources(report_id: str, request: Request):
+    if report_id not in REPORT_CONTEXTS:
+        session_data = get_session(report_id)
+        if session_data:
+            REPORT_CONTEXTS[report_id] = session_data
+        else:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+
+    context = REPORT_CONTEXTS[report_id]
+    if not _can_access_report(context, _get_optional_user(request)):
+        return JSONResponse({"error": "Access denied"}, status_code=403)
+
+    pages = _parse_raw_text_pages(context.get("raw_text") or "")
+    return JSONResponse(
+        {
+            "reportId": report_id,
+            "filename": context.get("filename") or "Medical Report",
+            "pages": pages,
+        },
+        status_code=200,
+    )
+
+
 # --- API Endpoints ---
 @app.post("/upload")
 async def upload_file(
@@ -272,6 +380,8 @@ async def upload_file(
     background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(None),
     language: str = Form("en"),
+    redactPii: bool = Form(False),
+    localOnly: bool = Form(False),
 ):
     user = _get_optional_user(request)
     user_id = user["id"] if user else None
@@ -300,20 +410,31 @@ async def upload_file(
 
     report_id = str(uuid.uuid4())
     filename = secure_filename(f"{report_id}_{file.filename}")
+    os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
     filepath = os.path.join(Config.UPLOAD_FOLDER, filename)
 
     with open(filepath, "wb") as f:
         f.write(contents)
+
+    privacy_mode = "local_only" if localOnly else ("redacted" if redactPii else "standard")
 
     REPORT_CONTEXTS[report_id] = {
         "ready": False,
         "status": "Initializing...",
         "user_id": user_id,
         "filename": file.filename,
+        "privacy_mode": privacy_mode,
     }
 
-    logger.info(f"Starting background processing for report {report_id}")
-    background_tasks.add_task(process_report_async, report_id, filepath, language)
+    logger.info(f"Starting background processing for report {report_id} (privacy={privacy_mode})")
+    background_tasks.add_task(
+        process_report_async,
+        report_id,
+        filepath,
+        language,
+        redact_pii=redactPii,
+        local_only=localOnly,
+    )
 
     return JSONResponse(
         {
@@ -374,6 +495,7 @@ def get_report(report_id: str, request: Request):
             "data": context["summary_data"],
             "audioUrl": context.get("audio_url"),
             "language": context.get("language", "en"),
+            "privacyMode": context.get("privacy_mode", "standard"),
         },
         status_code=200,
     )
@@ -530,19 +652,38 @@ def _safe_parse_summary_json(summary_raw: str) -> dict:
     return {"narrative_summary": cleaned[:600] if cleaned else "Report processed."}
 
 
-def process_report_async(report_id: str, filepath: str, language: str):
+def process_report_async(
+    report_id: str,
+    filepath: str,
+    language: str,
+    redact_pii: bool = False,
+    local_only: bool = False,
+):
     try:
         ext = os.path.splitext(filepath)[1].lower()
         summary_data = None
         raw_text = ""
+        privacy_mode = "local_only" if local_only else ("redacted" if redact_pii else "standard")
 
         if ext == ".dcm":
             REPORT_CONTEXTS[report_id]["status"] = "Reading DICOM scan..."
-            png_bytes, dicom_meta = convert_dicom_to_png(filepath)
+            png_bytes, slice_urls, dicom_meta = convert_dicom_series(filepath)
+            if slice_urls:
+                dicom_meta["slices"] = slice_urls
             REPORT_CONTEXTS[report_id]["status"] = "Analyzing medical imaging..."
             summary_data, raw_text = analyze_medical_imaging(
-                png_bytes, mime_type="image/png", language=language, dicom_meta=dicom_meta
+                png_bytes,
+                mime_type="image/png",
+                language=language,
+                dicom_meta=dicom_meta,
+                local_only=local_only,
+                redact_pii=redact_pii,
             )
+            if not Config.KEEP_UPLOADS and os.path.exists(filepath):
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
         elif ext in (".png", ".jpg", ".jpeg", ".webp"):
             REPORT_CONTEXTS[report_id]["status"] = "Scanning uploaded image..."
             with open(filepath, "rb") as f:
@@ -552,24 +693,40 @@ def process_report_async(report_id: str, filepath: str, language: str):
             if classify_image_input(quick_ocr) == "imaging_scan":
                 REPORT_CONTEXTS[report_id]["status"] = "Analyzing medical imaging..."
                 summary_data, raw_text = analyze_medical_imaging(
-                    img_bytes, mime_type=mime, language=language
+                    img_bytes,
+                    mime_type=mime,
+                    language=language,
+                    local_only=local_only,
+                    redact_pii=redact_pii,
                 )
+                if not Config.KEEP_UPLOADS and os.path.exists(filepath):
+                    try:
+                        os.remove(filepath)
+                    except OSError:
+                        pass
 
         if summary_data is None:
             REPORT_CONTEXTS[report_id]["status"] = "Extracting text..."
-            raw_text = extract_text_from_pdf(filepath)
+            raw_text = extract_text_from_pdf(filepath, local_only=local_only)
+            if redact_pii or local_only:
+                raw_text, _ = redact_medical_pii(raw_text) if redact_pii else (raw_text, {})
 
-            # Start PageIndex indexing in parallel so it never blocks the fast summary path
-            if ext == ".pdf":
+            # Start PageIndex indexing in parallel ONLY when cloud indexing is allowed
+            if ext == ".pdf" and not local_only and not redact_pii:
                 REPORT_CONTEXTS[report_id]["status"] = "Indexing report..."
                 threading.Thread(
                     target=_index_report_background,
                     args=(report_id, filepath),
                     daemon=True,
                 ).start()
+            elif not Config.KEEP_UPLOADS and os.path.exists(filepath):
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
 
             REPORT_CONTEXTS[report_id]["status"] = "Analyzing biomarkers..."
-            summary_raw = simplify_medical_report(raw_text, language=language)
+            summary_raw = simplify_medical_report(raw_text, language=language, local_only=local_only)
             summary_data = _safe_parse_summary_json(summary_raw)
             summary_data = normalize_summary_payload(summary_data, raw_text, language=language)
 
@@ -589,6 +746,7 @@ def process_report_async(report_id: str, filepath: str, language: str):
                 "audio_url": None,
                 "user_id": owner_id,
                 "filename": orig_filename,
+                "privacy_mode": privacy_mode,
                 "translations": {language: summary_data},
             }
         )
@@ -601,10 +759,13 @@ def process_report_async(report_id: str, filepath: str, language: str):
             raw_text=raw_text,
             user_id=owner_id,
             filename=orig_filename,
+            privacy_mode=privacy_mode,
         )
 
-        # Synthesize Murf summary voice asynchronously
+        # Synthesize Murf summary voice asynchronously (skip in local_only privacy mode)
         def _bg_summary_voice():
+            if local_only:
+                return
             try:
                 voice_text = summary_data.get("narrative_summary", "")
                 if not voice_text:
@@ -622,6 +783,7 @@ def process_report_async(report_id: str, filepath: str, language: str):
                         raw_text=raw_text,
                         user_id=owner_id,
                         filename=orig_filename,
+                        privacy_mode=privacy_mode,
                     )
             except Exception as voice_err:
                 logger.warning(f"Background summary voice skipped for {report_id}: {voice_err}")
@@ -727,6 +889,8 @@ def ask_followup(request: Request, payload: FollowupRequest = Body(default_facto
             return JSONResponse({"error": "Access denied"}, status_code=403)
         pi_doc_id = report_context.get("pi_doc_id")
         raw_text = report_context.get("raw_text", "")
+        session_local_only = report_context.get("privacy_mode") == "local_only"
+        use_local_only = bool(payload.localOnly) if payload.localOnly is not None else session_local_only
 
         answer_text, evidence = answer_followup_question(
             report_id=report_id,
@@ -737,10 +901,11 @@ def ask_followup(request: Request, payload: FollowupRequest = Body(default_facto
             raw_text=raw_text,
             summary_data=report_context.get("summary_data"),
             return_evidence=True,
+            local_only=use_local_only,
         )
         voice_result = (
             generate_voice_audio(answer_text, language=language)
-            if payload.includeVoice
+            if payload.includeVoice and not use_local_only
             else {"audioUrl": None, "error": None}
         )
 
@@ -1022,7 +1187,8 @@ def translate_report(request: Request, payload: TranslateReportRequest = Body(..
         translated_data = _build_demo_summary(target_lang, ctx.get("raw_text") or _build_demo_raw_text())
         translations[target_lang] = translated_data
     else:
-        translated_data = translate_summary_payload(orig_summary, target_lang)
+        use_local_only = ctx.get("privacy_mode") == "local_only"
+        translated_data = translate_summary_payload(orig_summary, target_lang, local_only=use_local_only)
         # Only cache if translation actually changed the narrative when switching languages
         if target_lang == orig_lang or translated_data.get("narrative_summary") != orig_summary.get("narrative_summary"):
             translations[target_lang] = translated_data
@@ -1034,6 +1200,7 @@ def translate_report(request: Request, payload: TranslateReportRequest = Body(..
             "data": translated_data,
             "audioUrl": None,
             "language": target_lang,
+            "privacyMode": ctx.get("privacy_mode", "standard"),
         },
         status_code=200,
     )

@@ -10,6 +10,7 @@ interface TiltMetricCardProps {
   active: boolean;
   language?: Language;
   onClick: () => void;
+  onInspectSource?: (page: number | null, snippet: string | null) => void;
 }
 
 function statusStyles(status: string) {
@@ -62,7 +63,14 @@ function splitValueAndRange(valueBadge: string, referenceRange?: string | null) 
   };
 }
 
-export function TiltMetricCard({ metric, index, active, language = 'en', onClick }: TiltMetricCardProps) {
+export function TiltMetricCard({
+  metric,
+  index,
+  active,
+  language = 'en',
+  onClick,
+  onInspectSource,
+}: TiltMetricCardProps) {
   const cardRef = useRef<HTMLDivElement>(null);
   const [spot, setSpot] = useState({ mx: 50, my: 50, hovered: false });
   const [showEvidence, setShowEvidence] = useState(false);
@@ -224,7 +232,7 @@ export function TiltMetricCard({ metric, index, active, language = 'en', onClick
             className="space-y-1.5 rounded-xl border border-[#d0d5dd] bg-[#eef0f3] p-3 text-xs text-[#3e434d]"
           >
             {metric.source_snippet ? (
-              <div>
+              <div className="space-y-2">
                 <span className="font-semibold text-[#1f2de6]">
                   {ui.pdfQuote}
                   {metric.source_page ? ` (${ui.pageLabel} ${metric.source_page})` : ''}:
@@ -232,6 +240,16 @@ export function TiltMetricCard({ metric, index, active, language = 'en', onClick
                 <p className="mt-0.5 font-mono text-[11px] leading-relaxed text-[#0b0c0e]">
                   “{metric.source_snippet}”
                 </p>
+                {onInspectSource && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectSource(metric.source_page ?? 1, metric.source_snippet ?? null)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#1f2de6]/30 bg-white px-2.5 py-1 text-[11px] font-bold text-[#1f2de6] hover:bg-[#eef2ff]"
+                  >
+                    <FileText className="h-3 w-3" />
+                    {language === 'hi' ? 'मूल पृष्ठ खोलें' : 'Open Source Page'}
+                  </button>
+                )}
               </div>
             ) : (
               <p className="font-medium text-[#92400e]">{ui.unverifiedNote}</p>

@@ -5,8 +5,10 @@ import {
   ArrowRight,
   FileText,
   Languages,
+  Lock,
   Move3d,
   PlayCircle,
+  ShieldCheck,
   Sparkles,
   UploadCloud,
   Volume2,
@@ -19,7 +21,11 @@ import { LANGUAGE_META, type Language } from '../types/medilo';
 interface UploadViewProps {
   language: Language;
   onLanguageChange: (lang: Language) => void;
-  onUpload: (file: File, language: Language) => Promise<void>;
+  onUpload: (
+    file: File,
+    language: Language,
+    options?: { redactPii?: boolean; localOnly?: boolean }
+  ) => Promise<void>;
   onLoadDemo: (language: Language) => Promise<void>;
   onPulse: () => void;
   isUploading: boolean;
@@ -65,6 +71,8 @@ export function UploadView({
   const [dragActive, setDragActive] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [greetingLoading, setGreetingLoading] = useState(false);
+  const [redactPii, setRedactPii] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
   const ui = getUiStrings(language);
 
   useEffect(() => {
@@ -108,7 +116,7 @@ export function UploadView({
   const handleSubmit = async () => {
     if (!selectedFile || isUploading) return;
     onPulse();
-    await onUpload(selectedFile, language);
+    await onUpload(selectedFile, language, { redactPii, localOnly });
   };
 
   const activeError = localError || error;
@@ -252,6 +260,79 @@ export function UploadView({
                 </span>
               </div>
             </div>
+          </div>
+
+          {/* Privacy & Processing Controls */}
+          <div data-enter className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={redactPii}
+              onClick={() => setRedactPii((v) => !v)}
+              className={`flex min-h-[48px] items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+                redactPii
+                  ? 'border-[#1f2de6] bg-[#eef2ff] text-[#0b0c0e]'
+                  : 'border-[#d0d5dd] bg-white text-[#3e434d] hover:border-[#1f2de6]/50'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <ShieldCheck className={`h-4 w-4 shrink-0 ${redactPii ? 'text-[#1f2de6]' : 'text-[#5d6470]'}`} />
+                <span>
+                  <span className="block text-xs font-bold text-[#0b0c0e]">
+                    {language === 'hi' ? 'व्यक्तिगत जानकारी छिपाएँ (PII)' : 'Mask Personal Info (PII)'}
+                  </span>
+                  <span className="block text-[11px] text-[#5d6470]">
+                    {language === 'hi' ? 'नाम, फोन, ID क्लाउड से पहले हटाएँ' : 'Strip name, phone & IDs before AI'}
+                  </span>
+                </span>
+              </span>
+              <span
+                className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors ${
+                  redactPii ? 'bg-[#1f2de6]' : 'bg-[#d0d5dd]'
+                }`}
+              >
+                <span
+                  className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                    redactPii ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={localOnly}
+              onClick={() => setLocalOnly((v) => !v)}
+              className={`flex min-h-[48px] items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+                localOnly
+                  ? 'border-[#059669] bg-[#ecfdf5] text-[#0b0c0e]'
+                  : 'border-[#d0d5dd] bg-white text-[#3e434d] hover:border-[#059669]/50'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Lock className={`h-4 w-4 shrink-0 ${localOnly ? 'text-[#059669]' : 'text-[#5d6470]'}`} />
+                <span>
+                  <span className="block text-xs font-bold text-[#0b0c0e]">
+                    {language === 'hi' ? 'केवल लोकल मोड' : 'Local-Only Mode'}
+                  </span>
+                  <span className="block text-[11px] text-[#5d6470]">
+                    {language === 'hi' ? 'बिना क्लाउड AI के ऑफ़लाइन विश्लेषण' : 'Zero cloud AI or cloud voice calls'}
+                  </span>
+                </span>
+              </span>
+              <span
+                className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors ${
+                  localOnly ? 'bg-[#059669]' : 'bg-[#d0d5dd]'
+                }`}
+              >
+                <span
+                  className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                    localOnly ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
           </div>
 
           {activeError && (

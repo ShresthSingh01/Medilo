@@ -4,7 +4,7 @@ import os
 import hashlib
 import time
 
-DB_PATH = os.path.join(os.getcwd(), ".session_store.db")
+DB_PATH = os.getenv("MEDILO_DB_PATH") or os.path.join(os.getcwd(), ".session_store.db")
 
 # Cache configuration
 CACHE_TTL_DAYS = 7  # Cache expires after 7 days
@@ -12,6 +12,9 @@ MIN_TTS_LENGTH = 50  # Skip TTS for answers shorter than this
 
 def init_db():
     """Creates the sessions table and cache table if they don't exist."""
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     print(f"DEBUG: Initializing Session Store at {DB_PATH}")
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -86,6 +89,9 @@ def init_db():
         except: pass
         try:
             cursor.execute('ALTER TABLE api_response_cache ADD COLUMN evidence_json TEXT')
+        except: pass
+        try:
+            cursor.execute('ALTER TABLE sessions ADD COLUMN privacy_mode TEXT')
         except: pass
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, created_at)')
         conn.commit()
@@ -298,16 +304,16 @@ def cleanup_expired_cache():
         print(f"DEBUG: Error cleaning up cache: {e}")
         return 0
 
-def save_session(report_id, summary_data, language, pi_doc_id=None, audio_url=None, raw_text=None, user_id=None, filename=None):
+def save_session(report_id, summary_data, language, pi_doc_id=None, audio_url=None, raw_text=None, user_id=None, filename=None, privacy_mode=None):
     """Upserts a session record as a JSON blob."""
     try:
         summary_json = json.dumps(summary_data)
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                INSERT OR REPLACE INTO sessions (report_id, summary_data, language, pi_doc_id, audio_url, raw_text, user_id, filename)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (report_id, summary_json, language, pi_doc_id, audio_url, raw_text, user_id, filename))
+                INSERT OR REPLACE INTO sessions (report_id, summary_data, language, pi_doc_id, audio_url, raw_text, user_id, filename, privacy_mode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (report_id, summary_json, language, pi_doc_id, audio_url, raw_text, user_id, filename, privacy_mode or "standard"))
             conn.commit()
     except Exception as e:
         print(f"DEBUG: Error saving session to SQLite: {e}")
@@ -319,7 +325,7 @@ def get_session(report_id):
     try:
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
-            cursor.execute('SELECT summary_data, language, pi_doc_id, audio_url, raw_text, user_id, filename FROM sessions WHERE report_id = ?', (report_id,))
+            cursor.execute('SELECT summary_data, language, pi_doc_id, audio_url, raw_text, user_id, filename, privacy_mode FROM sessions WHERE report_id = ?', (report_id,))
             row = cursor.fetchone()
             if row:
                 return {
@@ -330,6 +336,7 @@ def get_session(report_id):
                     "raw_text": row[4],
                     "user_id": row[5],
                     "filename": row[6],
+                    "privacy_mode": row[7] or "standard",
                     "ready": True
                 }
     except Exception as e:
@@ -344,12 +351,12 @@ def list_user_history(user_id: str) -> list[dict]:
     try:
         with sqlite3.connect(DB_PATH) as conn:
             rows = conn.execute('''
-                SELECT report_id, summary_data, language, filename, created_at
+                SELECT report_id, summary_data, language, filename, created_at, privacy_mode
                 FROM sessions
                 WHERE user_id = ?
                 ORDER BY datetime(created_at) DESC, rowid DESC
             ''', (user_id,)).fetchall()
-            for rid, summary_raw, lang, filename, created_at in rows:
+            for rid, summary_raw, lang, filename, created_at, privacy_mode in rows:
                 try:
                     summary = json.loads(summary_raw or "{}")
                 except Exception:
@@ -369,10 +376,42 @@ def list_user_history(user_id: str) -> list[dict]:
                     "urgentCount": urgent,
                     "attentionCount": attention,
                     "normalCount": normal,
+                    "reportType": summary.get("report_type") or "lab",
+                    "privacyMode": privacy_mode or "standard",
                 })
     except Exception as e:
         print(f"DEBUG: Error listing history for {user_id}: {e}")
     return items
+
+
+def list_user_sessions_full(user_id: str) -> list[dict]:
+    """Return full parsed summaries for a user_id for longitudinal trend aggregation."""
+    if not user_id or not os.path.exists(DB_PATH):
+        return []
+    rows_out = []
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute('''
+                SELECT report_id, summary_data, language, filename, created_at
+                FROM sessions
+                WHERE user_id = ?
+                ORDER BY datetime(created_at) ASC, rowid ASC
+            ''', (user_id,)).fetchall()
+            for rid, summary_raw, lang, filename, created_at in rows:
+                try:
+                    summary = json.loads(summary_raw or "{}")
+                except Exception:
+                    summary = {}
+                rows_out.append({
+                    "report_id": rid,
+                    "summary_data": summary,
+                    "language": lang or "en",
+                    "filename": filename or "Medical Report.pdf",
+                    "created_at": created_at,
+                })
+    except Exception as e:
+        print(f"DEBUG: Error loading full sessions for {user_id}: {e}")
+    return rows_out
 
 def load_all_sessions():
     """Returns all sessions."""
@@ -391,6 +430,9 @@ def load_all_sessions():
             if 'pi_doc_id' in columns: select_cols.append('pi_doc_id')
             if 'audio_url' in columns: select_cols.append('audio_url')
             if 'raw_text' in columns: select_cols.append('raw_text')
+            if 'user_id' in columns: select_cols.append('user_id')
+            if 'filename' in columns: select_cols.append('filename')
+            if 'privacy_mode' in columns: select_cols.append('privacy_mode')
             
             query = f"SELECT {', '.join(select_cols)} FROM sessions"
             cursor.execute(query)
@@ -412,6 +454,15 @@ def load_all_sessions():
                     idx += 1
                 if 'raw_text' in columns:
                     sessions[rid]['raw_text'] = row[idx]
+                    idx += 1
+                if 'user_id' in columns:
+                    sessions[rid]['user_id'] = row[idx]
+                    idx += 1
+                if 'filename' in columns:
+                    sessions[rid]['filename'] = row[idx]
+                    idx += 1
+                if 'privacy_mode' in columns:
+                    sessions[rid]['privacy_mode'] = row[idx] or "standard"
                     idx += 1
                     
     except Exception as e:

@@ -41,6 +41,8 @@ export interface PatientInfo {
   report_no: string;
 }
 
+export type PrivacyMode = 'standard' | 'redacted' | 'local_only';
+
 export interface ClinicalMetric {
   label: string;
   status: 'green' | 'yellow' | 'red' | string;
@@ -52,6 +54,21 @@ export interface ClinicalMetric {
   reference_range?: string | null;
   signal_reason?: string | null;
   senior_tip?: string | null;
+  urgency_triggered?: boolean;
+  urgency_threshold?: string | null;
+}
+
+export interface CriticalTriageMarker {
+  label: string;
+  value_badge: string;
+  threshold: string;
+}
+
+export interface CriticalTriage {
+  level: 'routine' | 'priority' | 'critical' | string;
+  headline: string;
+  guidance: string;
+  triggered_markers: CriticalTriageMarker[];
 }
 
 export interface UrgentAction {
@@ -66,6 +83,9 @@ export interface ImagingFindings {
   observations: string[];
   questions_for_doctor: string[];
   safety_note?: string;
+  slices?: string[];
+  slice_count?: number;
+  pixel_spacing?: [number, number] | null;
 }
 
 export interface ReportData {
@@ -76,6 +96,7 @@ export interface ReportData {
   clinical_metrics: ClinicalMetric[];
   imaging_findings?: ImagingFindings | null;
   urgent_action?: UrgentAction;
+  critical_triage?: CriticalTriage;
   aiInsight?: string;
   keyFocus?: string;
 }
@@ -99,6 +120,7 @@ export interface ReportResponse {
   data?: ReportData;
   audioUrl?: string | null;
   language?: Language;
+  privacyMode?: PrivacyMode;
   error?: string;
 }
 
@@ -157,4 +179,69 @@ export interface HistoryItem {
   urgentCount: number;
   attentionCount: number;
   normalCount: number;
+  reportType?: 'lab' | 'imaging';
+  privacyMode?: PrivacyMode;
+}
+
+export interface ReportSourcePage {
+  page: number;
+  lines: string[];
+}
+
+export interface ReportSourcesResponse {
+  reportId: string;
+  filename: string;
+  pages: ReportSourcePage[];
+}
+
+export interface TrendPoint {
+  reportId: string;
+  filename: string;
+  date: string;
+  createdAt?: string | null;
+  value: number;
+  valueBadge: string;
+  status: string;
+}
+
+export interface BiomarkerTrendSeries {
+  marker: string;
+  category: string;
+  unit: string;
+  normalRange?: string | null;
+  normalMin?: number | null;
+  normalMax?: number | null;
+  latestValue: number;
+  latestBadge: string;
+  latestStatus: string;
+  latestDelta?: number | null;
+  trendDirection: 'up' | 'down' | 'stable';
+  points: TrendPoint[];
+}
+
+export interface TrendsResponse {
+  reportCount: number;
+  series: BiomarkerTrendSeries[];
+}
+
+export interface CompareItem {
+  marker: string;
+  changeType: 'improved' | 'worsened' | 'unchanged' | 'new' | 'missing';
+  currentValue?: string | null;
+  previousValue?: string | null;
+  currentStatus?: string | null;
+  previousStatus?: string | null;
+  delta?: number | null;
+  unit?: string;
+}
+
+export interface CompareResponse {
+  currentReportId: string;
+  previousReportId: string;
+  currentDate: string;
+  previousDate: string;
+  summary: string;
+  improvedCount: number;
+  worsenedCount: number;
+  items: CompareItem[];
 }

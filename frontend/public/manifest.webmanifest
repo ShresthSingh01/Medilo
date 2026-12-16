@@ -1,0 +1,17 @@
+{
+  "name": "Medilo — Clinical Report Observatory",
+  "short_name": "Medilo",
+  "description": "Senior-friendly clinical report & imaging companion with English & Hindi voice guidance.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eef0f3",
+  "theme_color": "#1f2de6",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

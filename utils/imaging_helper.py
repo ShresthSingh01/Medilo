@@ -46,44 +46,88 @@ def make_preview_data_url(img_bytes: bytes, max_dim: int = 900) -> str:
         return ""
 
 
-def convert_dicom_to_png(dcm_path: str) -> tuple[bytes, dict]:
-    """Read a DICOM (.dcm) file and return (png_bytes, metadata_dict)."""
+def _normalize_dicom_array_to_png_bytes(arr, slope: float, intercept: float, photometric: str, min_v: float | None = None, max_v: float | None = None) -> bytes:
+    """Window/level a 2D or RGB DICOM numpy array and encode as PNG bytes."""
+    import numpy as np
+
+    scaled = arr.astype(np.float32) * slope + intercept
+    if photometric == "MONOCHROME1":
+        scaled = -scaled
+    lo = float(np.min(scaled)) if min_v is None else min_v
+    hi = float(np.max(scaled)) if max_v is None else max_v
+    if hi > lo:
+        norm = ((scaled - lo) / (hi - lo)) * 255.0
+    else:
+        norm = np.zeros_like(scaled)
+    img = Image.fromarray(norm.clip(0, 255).astype(np.uint8))
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def convert_dicom_series(dcm_path: str, max_slices: int = 24) -> tuple[bytes, list[str], dict]:
+    """Read a DICOM (.dcm) file and return (middle_png_bytes, slice_data_urls, metadata_dict)."""
     import numpy as np
     import pydicom
 
     ds = pydicom.dcmread(dcm_path)
+    raw_spacing = getattr(ds, "PixelSpacing", None)
+    pixel_spacing = None
+    if raw_spacing and len(raw_spacing) >= 2:
+        try:
+            pixel_spacing = [round(float(raw_spacing[0]), 4), round(float(raw_spacing[1]), 4)]
+        except Exception:
+            pixel_spacing = None
+
     meta = {
         "modality": str(getattr(ds, "Modality", "") or "Medical Scan").strip(),
         "body_part": str(getattr(ds, "BodyPartExamined", "") or "").strip(),
         "patient_name": str(getattr(ds, "PatientName", "") or "").replace("^", " ").strip(),
         "study_date": str(getattr(ds, "StudyDate", "") or "").strip(),
         "institution": str(getattr(ds, "InstitutionName", "") or "").strip(),
+        "pixel_spacing": pixel_spacing,
+        "slice_count": 1,
     }
 
     arr = ds.pixel_array.astype(np.float32)
-    if arr.ndim == 3:
-        # Multi-frame or RGB: pick middle slice if grayscale stack, else keep RGB
-        if arr.shape[-1] not in (3, 4):
-            arr = arr[arr.shape[0] // 2]
-
     slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
     intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
-    arr = arr * slope + intercept
+    photometric = str(getattr(ds, "PhotometricInterpretation", "")).upper()
 
-    if str(getattr(ds, "PhotometricInterpretation", "")).upper() == "MONOCHROME1":
-        arr = -arr
+    slice_urls: list[str] = []
+    if arr.ndim == 3 and arr.shape[-1] not in (3, 4):
+        total = arr.shape[0]
+        meta["slice_count"] = int(total)
+        scaled_stack = arr * slope + intercept
+        if photometric == "MONOCHROME1":
+            scaled_stack = -scaled_stack
+        stack_min = float(np.min(scaled_stack))
+        stack_max = float(np.max(scaled_stack))
+        indices = (
+            list(range(total))
+            if total <= max_slices
+            else [int(round(i * (total - 1) / (max_slices - 1))) for i in range(max_slices)]
+        )
+        for idx in indices:
+            png_bytes = _normalize_dicom_array_to_png_bytes(
+                arr[idx], slope, intercept, photometric, min_v=stack_min, max_v=stack_max
+            )
+            url = make_preview_data_url(png_bytes, max_dim=720)
+            if url:
+                slice_urls.append(url)
+        mid_png = _normalize_dicom_array_to_png_bytes(
+            arr[total // 2], slope, intercept, photometric, min_v=stack_min, max_v=stack_max
+        )
+        return mid_png, slice_urls, meta
 
-    min_v = float(np.min(arr))
-    max_v = float(np.max(arr))
-    if max_v > min_v:
-        arr = ((arr - min_v) / (max_v - min_v)) * 255.0
-    else:
-        arr = np.zeros_like(arr)
+    png_bytes = _normalize_dicom_array_to_png_bytes(arr, slope, intercept, photometric)
+    return png_bytes, [], meta
 
-    img = Image.fromarray(arr.clip(0, 255).astype(np.uint8))
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG")
-    return buf.getvalue(), meta
+
+def convert_dicom_to_png(dcm_path: str) -> tuple[bytes, dict]:
+    """Read a DICOM (.dcm) file and return (png_bytes, metadata_dict)."""
+    png_bytes, _, meta = convert_dicom_series(dcm_path, max_slices=1)
+    return png_bytes, meta
 
 
 def classify_image_input(ocr_text: str) -> str:
@@ -188,6 +232,9 @@ def _normalize_imaging_payload(
             "observations": observations[:6],
             "questions_for_doctor": questions[:4],
             "safety_note": safety_note,
+            **({"slices": meta["slices"]} if meta.get("slices") else {}),
+            **({"slice_count": meta["slice_count"]} if meta.get("slice_count") else {}),
+            **({"pixel_spacing": meta["pixel_spacing"]} if meta.get("pixel_spacing") else {}),
         },
         "urgent_action": urgent_action,
         "aiInsight": str(raw_data.get("ai_insight") or raw_data.get("aiInsight") or (f"{modality} — {body_part}")),
@@ -213,24 +260,34 @@ def analyze_medical_imaging(
     mime_type: str = "image/jpeg",
     language: str = "en",
     dicom_meta: dict | None = None,
+    local_only: bool = False,
+    redact_pii: bool = False,
 ) -> tuple[dict, str]:
     """
     Analyze a raw medical imaging scan (X-Ray, MRI, CT, Ultrasound) using Gemini Vision
     with strict non-diagnostic safety framing, returning (summary_data, raw_text).
     """
     preview_data_url = make_preview_data_url(img_bytes)
+    safe_meta = dict(dicom_meta or {})
+    if redact_pii and safe_meta:
+        if safe_meta.get("patient_name"):
+            safe_meta["patient_name"] = "[REDACTED]"
+        if safe_meta.get("institution"):
+            safe_meta["institution"] = "[REDACTED]"
+
     api_key = (Config.GEMINI_API_KEY or "").strip()
     is_hi = language == "hi"
 
-    if not api_key or api_key.startswith("your_"):
-        return _normalize_imaging_payload({}, language, preview_data_url, dicom_meta)
+    if local_only or not api_key or api_key.startswith("your_"):
+        return _normalize_imaging_payload({}, language, preview_data_url, safe_meta)
 
+    prompt_meta = {k: v for k, v in safe_meta.items() if k != "slices"}
     lang_rule = (
         "Write ALL human-readable fields (narrative_summary, modality, body_part, scan_quality, observations, questions_for_doctor, urgent_action, ai_insight, key_focus) in simple, respectful Hindi (Devanagari script)."
         if is_hi
         else "Write ALL human-readable fields in simple, reassuring everyday English."
     )
-    meta_hint = f"\nDICOM Metadata: {json.dumps(dicom_meta)}" if dicom_meta else ""
+    meta_hint = f"\nDICOM Metadata: {json.dumps(prompt_meta)}" if prompt_meta else ""
 
     prompt = (
         "You are Medilo, a compassionate medical imaging guide helping patients prepare for their doctor visit.\n"
@@ -294,4 +351,4 @@ def analyze_medical_imaging(
         except Exception as exc:
             logger.warning(f"Imaging analysis error ({candidate_model}): {exc}")
 
-    return _normalize_imaging_payload(parsed, language, preview_data_url, dicom_meta)
+    return _normalize_imaging_payload(parsed, language, preview_data_url, safe_meta)

@@ -3,7 +3,7 @@ import { AnimatePresence } from 'framer-motion';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
-import { History, LogOut, Stethoscope, User } from 'lucide-react';
+import { History, LogOut, Stethoscope, User, WifiOff } from 'lucide-react';
 import {
   getCurrentUser,
   getReport,
@@ -16,7 +16,7 @@ import { BioAcousticStage } from './components/BioAcousticStage';
 import { BootPreloader } from './components/BootPreloader';
 import { HistorySheet } from './components/HistorySheet';
 import { useMurfAudio } from './hooks/useMurfAudio';
-import type { AuthUser, CoreMode, Language, ReportData } from './types/medilo';
+import type { AuthUser, CoreMode, Language, PrivacyMode, ReportData } from './types/medilo';
 import { AnalyzingView } from './views/AnalyzingView';
 import { AuthView } from './views/AuthView';
 import { ReportView } from './views/ReportView';
@@ -37,8 +37,23 @@ export function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [privacyMode, setPrivacyMode] = useState<PrivacyMode>('standard');
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
 
   const audio = useMurfAudio();
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     getCurrentUser()
@@ -70,14 +85,21 @@ export function App() {
     setPulseKey((k) => k + 1);
   }, []);
 
-  const handleUpload = async (file: File, lang: Language) => {
+  const handleUpload = async (
+    file: File,
+    lang: Language,
+    options?: { redactPii?: boolean; localOnly?: boolean }
+  ) => {
     setUploadError(null);
     setReportId(null);
     setLanguage(lang);
+    setPrivacyMode(
+      options?.localOnly ? 'local_only' : options?.redactPii ? 'redacted' : 'standard'
+    );
     setIsUploading(true);
     setStage('analyzing');
     try {
-      const res = await uploadReport(file, lang);
+      const res = await uploadReport(file, lang, options);
       setReportId(res.reportId);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Failed to upload report.');
@@ -95,6 +117,7 @@ export function App() {
         setReportId(res.reportId);
         setReportData(res.data);
         setSummaryAudioUrl(res.audioUrl ?? null);
+        setPrivacyMode(res.privacyMode ?? 'standard');
         setLanguage(lang);
         setStage('report');
       }
@@ -112,6 +135,7 @@ export function App() {
       if (res.ready && res.data) {
         setReportData(res.data);
         setSummaryAudioUrl(res.audioUrl ?? null);
+        setPrivacyMode(res.privacyMode ?? 'standard');
         setStage('report');
       }
     } catch (err) {
@@ -130,6 +154,7 @@ export function App() {
     if (res.data) {
       setReportData(res.data);
       setSummaryAudioUrl(res.audioUrl ?? null);
+      if (res.privacyMode) setPrivacyMode(res.privacyMode);
     }
     setLanguage(nextLang);
   };
@@ -140,6 +165,7 @@ export function App() {
     setReportId(null);
     setReportData(null);
     setSummaryAudioUrl(null);
+    setPrivacyMode('standard');
     setUploadError(null);
     triggerPulse();
   };
@@ -153,6 +179,7 @@ export function App() {
         setReportId(targetReportId);
         setReportData(res.data);
         setSummaryAudioUrl(res.audioUrl ?? null);
+        setPrivacyMode(res.privacyMode ?? 'standard');
         if (res.language) setLanguage(res.language);
         setStage('report');
       }
@@ -218,6 +245,12 @@ export function App() {
         </button>
 
         <div className="flex flex-wrap items-center gap-2.5 text-xs font-semibold text-[#5d6470]">
+          {!isOnline && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#fde68a] bg-[#fffbeb] px-3 py-1.5 text-[#92400e] shadow-sm">
+              <WifiOff className="h-3.5 w-3.5 text-[#d97706]" />
+              {language === 'hi' ? 'ऑफ़लाइन कैश मोड' : 'Offline Mode'}
+            </span>
+          )}
           <span className="inline-flex items-center gap-2 rounded-full border border-[#d0d5dd] bg-white px-3.5 py-1.5 shadow-sm">
             <span
               className={`h-2 w-2 rounded-full ${
@@ -325,6 +358,8 @@ export function App() {
               data={reportData}
               audioUrl={summaryAudioUrl}
               language={language}
+              privacyMode={privacyMode}
+              isSignedIn={Boolean(user)}
               onLanguageChange={handleReportLanguageChange}
               onReset={handleReset}
               audio={audio}

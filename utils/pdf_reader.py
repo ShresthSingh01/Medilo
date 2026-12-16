@@ -186,14 +186,15 @@ def _extract_text_via_pytesseract(page_images: list[tuple[int, bytes, str]]) -> 
     return "\n\n".join(pages_out).strip()
 
 
-def _run_ocr_pipeline(page_images: list[tuple[int, bytes, str]]) -> str:
-    """Run Gemini Vision OCR first, then local RapidOCR, then pytesseract."""
+def _run_ocr_pipeline(page_images: list[tuple[int, bytes, str]], local_only: bool = False) -> str:
+    """Run Gemini Vision OCR first (unless local_only=True), then local RapidOCR, then pytesseract."""
     if not page_images:
         return ""
 
-    vision_text = _extract_text_via_gemini_vision(page_images)
-    if vision_text:
-        return vision_text
+    if not local_only:
+        vision_text = _extract_text_via_gemini_vision(page_images)
+        if vision_text:
+            return vision_text
 
     rapid_text = _extract_text_via_rapidocr(page_images)
     if rapid_text:
@@ -202,7 +203,7 @@ def _run_ocr_pipeline(page_images: list[tuple[int, bytes, str]]) -> str:
     return _extract_text_via_pytesseract(page_images)
 
 
-def _extract_text_via_ocr(doc, page_nums: list[int] | None = None) -> str:
+def _extract_text_via_ocr(doc, page_nums: list[int] | None = None, local_only: bool = False) -> str:
     """Render PDF pages to PNG and run Vision/Local OCR fallback for scanned PDFs."""
     page_images: list[tuple[int, bytes, str]] = []
     target_set = set(page_nums) if page_nums is not None else None
@@ -216,10 +217,10 @@ def _extract_text_via_ocr(doc, page_nums: list[int] | None = None) -> str:
         pix = page.get_pixmap(dpi=150)
         page_images.append((idx, pix.tobytes("png"), "image/png"))
 
-    return _run_ocr_pipeline(page_images)
+    return _run_ocr_pipeline(page_images, local_only=local_only)
 
 
-def extract_text_from_pdf(pdf_path: str) -> str:
+def extract_text_from_pdf(pdf_path: str, local_only: bool = False) -> str:
     """Extract layout-aware, page-marked text from a PDF or image, with Vision & local OCR."""
     if not os.path.exists(pdf_path):
         return f"Error: File {pdf_path} not found."
@@ -229,7 +230,7 @@ def extract_text_from_pdf(pdf_path: str) -> str:
         try:
             with open(pdf_path, "rb") as f:
                 img_bytes = f.read()
-            ocr_text = _run_ocr_pipeline([(1, img_bytes, _IMAGE_MIME_TYPES[ext])])
+            ocr_text = _run_ocr_pipeline([(1, img_bytes, _IMAGE_MIME_TYPES[ext])], local_only=local_only)
             if not ocr_text:
                 return "Error: Image report detected, but OCR could not extract text."
             return ocr_text[:MAX_EXTRACTED_CHARS].strip()
@@ -261,7 +262,7 @@ def extract_text_from_pdf(pdf_path: str) -> str:
 
         if alnum_count < MIN_SELECTABLE_ALNUM_CHARS:
             logger.info("Low selectable text (%d alnum chars); running full OCR fallback.", alnum_count)
-            ocr_text = _extract_text_via_ocr(doc)
+            ocr_text = _extract_text_via_ocr(doc, local_only=local_only)
             if ocr_text:
                 text = ocr_text
             elif not text:
@@ -269,7 +270,7 @@ def extract_text_from_pdf(pdf_path: str) -> str:
                 return "Error: Scanned or image-only PDF detected, but no OCR provider is available."
         elif sparse_pages:
             logger.info("Mixed PDF detected; running OCR on sparse pages: %s", sparse_pages[:MAX_OCR_PAGES])
-            ocr_partial = _extract_text_via_ocr(doc, page_nums=sparse_pages[:MAX_OCR_PAGES])
+            ocr_partial = _extract_text_via_ocr(doc, page_nums=sparse_pages[:MAX_OCR_PAGES], local_only=local_only)
             if ocr_partial:
                 text = f"{text}\n\n{ocr_partial}".strip()
 

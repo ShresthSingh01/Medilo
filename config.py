@@ -21,9 +21,9 @@ class Config:
     
     # Paths
     BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-    UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
+    UPLOAD_FOLDER = os.getenv("MEDILO_UPLOAD_DIR") or os.path.join(BASE_DIR, 'uploads')
     KB_PATH = os.path.join(BASE_DIR, "knowledge_base", "biomarkers.json")
-    DB_PATH = os.path.join(BASE_DIR, ".session_store.db")
+    DB_PATH = os.getenv("MEDILO_DB_PATH") or os.path.join(BASE_DIR, ".session_store.db")
     LOCAL_MODEL_PATH = os.getenv("LOCAL_MODEL_PATH", os.path.join(BASE_DIR, "qwen2.5-3b-instruct-q4_k_m.gguf"))
     LOCAL_MODEL_N_CTX = int(os.getenv("LOCAL_MODEL_N_CTX", "4096"))
     
@@ -38,6 +38,14 @@ class Config:
         ).split(",")
         if o.strip()
     ]
+    _render_url = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if _render_url and _render_url not in ALLOWED_ORIGINS:
+        ALLOWED_ORIGINS.append(_render_url)
+    _railway_domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    if _railway_domain:
+        _railway_url = f"https://{_railway_domain}".rstrip("/")
+        if _railway_url not in ALLOWED_ORIGINS:
+            ALLOWED_ORIGINS.append(_railway_url)
     KEEP_UPLOADS = os.getenv("KEEP_UPLOADS", "false").lower() == "true"
 
     # Centralized Language & Voice Mapping

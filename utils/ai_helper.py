@@ -381,6 +381,8 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
             "reference_range": inline_range.group(1) if inline_range else None,
             "signal_reason": None,
             "senior_tip": None,
+            "urgency_triggered": False,
+            "urgency_threshold": None,
         }
 
     normal_expr = str(entry.get("normal_range") or "")
@@ -401,6 +403,8 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
 
     updated_status = metric["status"]
     signal_reason = None
+    urgency_triggered = False
+    matched_urgency_threshold = None
 
     if val is not None:
         urgency_expr = str(entry.get("urgency_threshold") or "")
@@ -409,6 +413,8 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
 
         if urgency_expr and _matches_range_expr(val, urgency_expr):
             updated_status = "red"
+            urgency_triggered = True
+            matched_urgency_threshold = urgency_expr
             signal_reason = (
                 f"{val:g} तत्काल ध्यान देने योग्य सीमा में है ({urgency_expr})"
                 if is_hi
@@ -458,6 +464,64 @@ def _evaluate_biomarker_signal(metric: dict, gender: str = "", language: str = "
         "reference_range": normal_range_str,
         "signal_reason": signal_reason,
         "senior_tip": senior_tip,
+        "urgency_triggered": urgency_triggered,
+        "urgency_threshold": matched_urgency_threshold,
+    }
+
+
+def build_critical_triage(metrics: list[dict], summary_data: dict | None = None, language: str = "en") -> dict:
+    """Build deterministic red-flag triage guidance when critical thresholds are exceeded."""
+    is_hi = language == "hi"
+    triggered = [
+        {
+            "label": m.get("label", "Marker"),
+            "value_badge": m.get("value_badge", ""),
+            "threshold": m.get("urgency_threshold") or "",
+        }
+        for m in (metrics or [])
+        if m.get("urgency_triggered")
+    ]
+
+    if triggered:
+        names = ", ".join(f"{t['label']} ({t['value_badge']})" for t in triggered[:3])
+        return {
+            "level": "critical",
+            "headline": (
+                "तत्काल डॉक्टर से संपर्क करने योग्य मान"
+                if is_hi
+                else "Critical Value Alert — Contact Your Doctor Promptly"
+            ),
+            "guidance": (
+                f"{names} गंभीर सीमा में हैं। कृपया आज ही अपने डॉक्टर या नजदीकी क्लिनिक से संपर्क करें। यदि सीने में दर्द, चक्कर या सांस लेने में तकलीफ हो, तो तुरंत आपातकालीन सेवा लें।"
+                if is_hi
+                else f"{names} crossed a critical clinical threshold. Please contact your physician today to review these results, or seek urgent medical care if you feel chest pain, dizziness, or shortness of breath."
+            ),
+            "triggered_markers": triggered,
+        }
+
+    has_flagged = any(str(m.get("status", "")).lower() in ("red", "yellow", "orange", "amber") for m in (metrics or []))
+    is_imaging = isinstance(summary_data, dict) and summary_data.get("report_type") == "imaging"
+    if has_flagged or is_imaging:
+        return {
+            "level": "priority",
+            "headline": "डॉक्टर के साथ समीक्षा की सलाह" if is_hi else "Routine Physician Review Recommended",
+            "guidance": (
+                "कुछ मान या अवलोकन सामान्य सीमा से बाहर हैं; अपनी अगली नियमित विजिट में इन्हें डॉक्टर को दिखाएं।"
+                if is_hi
+                else "Some findings fall outside the standard range; share this snapshot at your next scheduled appointment."
+            ),
+            "triggered_markers": [],
+        }
+
+    return {
+        "level": "routine",
+        "headline": "कोई गंभीर रेड-फ्लैग नहीं" if is_hi else "No Critical Red Flags Detected",
+        "guidance": (
+            "सभी जांचे गए मान स्थिर दिखाई देते हैं; नियमित जांच जारी रखें।"
+            if is_hi
+            else "Reviewed values do not cross emergency thresholds; continue routine follow-up."
+        ),
+        "triggered_markers": [],
     }
 
 
@@ -559,6 +623,7 @@ def normalize_summary_payload(summary_data, report_text="", language="en"):
 
     metrics = verify_metrics_against_source(metrics, report_text)
     metrics = [_evaluate_biomarker_signal(m, gender=gender, language=language) for m in metrics]
+    critical_triage = build_critical_triage(metrics, payload, language=language)
 
     default_insight = "रिपोर्ट विश्लेषण पूरा हुआ।" if language == "hi" else "Report analysis complete."
     default_focus = "मुख्य मापदंडों की जांच करें।" if language == "hi" else "Review flagged metrics below."
@@ -576,6 +641,7 @@ def normalize_summary_payload(summary_data, report_text="", language="en"):
         "narrative_summary": payload.get("narrative_summary", "Report processed."),
         "clinical_metrics": metrics,
         "urgent_action": payload.get("urgent_action", {"title": "Advice", "description": "Review with doctor."}),
+        "critical_triage": critical_triage,
         "aiInsight": payload.get("ai_insight") or payload.get("aiInsight") or default_insight,
         "keyFocus": payload.get("key_focus") or payload.get("keyFocus") or default_focus,
     }
@@ -585,7 +651,7 @@ def _get_lang_meta(language: str) -> dict:
     return Config.LANGUAGE_CONFIG.get(language, Config.LANGUAGE_CONFIG["en"])
 
 
-def simplify_medical_report(report_text, language='en'):
+def simplify_medical_report(report_text, language='en', local_only: bool = False):
     """Initial report simplification with summary caching and fast cloud-first failover."""
     global API_USAGE
     
@@ -593,9 +659,10 @@ def simplify_medical_report(report_text, language='en'):
         return "Error: No text provided."
 
     report_hash = hashlib.md5(report_text[:MAX_INPUT_CHARS].encode("utf-8")).hexdigest()[:16]
+    cache_lang_key = f"{language}:local" if local_only else language
     try:
         from utils.session_store import get_cached_response, cache_response
-        cached = get_cached_response(report_hash, "__summary__", language, cache_type="summary")
+        cached = get_cached_response(report_hash, "__summary__", cache_lang_key, cache_type="summary")
         if cached and cached.get("text"):
             try:
                 parsed_cached = json.loads(_clean_json_string(cached["text"]))
@@ -618,47 +685,48 @@ def simplify_medical_report(report_text, language='en'):
             parsed_out = json.loads(raw_out)
             if isinstance(parsed_out, dict) and parsed_out.get("clinical_metrics"):
                 from utils.session_store import cache_response as _cr
-                _cr(report_hash, "__summary__", language, raw_out,
+                _cr(report_hash, "__summary__", cache_lang_key, raw_out,
                     api_source=source, model_used=model_used, cache_type="summary")
         except Exception:
             pass
         return raw_out
 
-    # 1a. Try Gemini first (fastest cloud path)
-    text, err = _generate_with_gemini(prompt, max_tokens=2800)
-    if text:
-        return _cache_and_return(_clean_json_string(text), "gemini_summary", Config.GEMINI_MODEL)
+    if not local_only:
+        # 1a. Try Gemini first (fastest cloud path)
+        text, err = _generate_with_gemini(prompt, max_tokens=2800)
+        if text:
+            return _cache_and_return(_clean_json_string(text), "gemini_summary", Config.GEMINI_MODEL)
 
-    # 1b. Try OpenRouter fast cloud models BEFORE slow CPU Local Qwen
-    if client:
-        for model in SUMMARY_MODELS:
-            if not is_model_available(model):
-                continue
-            try:
-                allowed, retry_after = acquire_api_slot("openrouter")
-                if not allowed:
-                    logger.warning(f"OpenRouter rate limit reached; retry after {retry_after}s.")
-                    break
-                API_USAGE["openrouter_calls"] += 1
-                resp = client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": prompt}],
-                    timeout=7,
-                )
-                res_text = _extract_text_from_response(resp)
-                if res_text:
-                    record_model_success(model)
-                    return _cache_and_return(_clean_json_string(res_text), "openrouter_summary", model)
-            except TimeoutError:
-                record_model_failure(model)
-                continue
-            except Exception as e:
-                logger.error(f"OpenRouter summary error ({model}): {e}")
-                record_model_failure(model)
-                continue
+        # 1b. Try OpenRouter fast cloud models BEFORE slow CPU Local Qwen
+        if client:
+            for model in SUMMARY_MODELS:
+                if not is_model_available(model):
+                    continue
+                try:
+                    allowed, retry_after = acquire_api_slot("openrouter")
+                    if not allowed:
+                        logger.warning(f"OpenRouter rate limit reached; retry after {retry_after}s.")
+                        break
+                    API_USAGE["openrouter_calls"] += 1
+                    resp = client.chat.completions.create(
+                        model=model,
+                        messages=[{"role": "user", "content": prompt}],
+                        timeout=7,
+                    )
+                    res_text = _extract_text_from_response(resp)
+                    if res_text:
+                        record_model_success(model)
+                        return _cache_and_return(_clean_json_string(res_text), "openrouter_summary", model)
+                except TimeoutError:
+                    record_model_failure(model)
+                    continue
+                except Exception as e:
+                    logger.error(f"OpenRouter summary error ({model}): {e}")
+                    record_model_failure(model)
+                    continue
 
     # 1c. Offline Local Fallback: Qwen2.5-3B GGUF
-    logger.info("Cloud summary unavailable/failed; falling back to local Qwen2.5-3B GGUF model.")
+    logger.info("Using local offline summary path (local_only=%s).", local_only)
     if language == "hi":
         hi_sys = (
             "You are Medilo, a compassionate medical report assistant for seniors. "
@@ -702,6 +770,11 @@ def simplify_medical_report(report_text, language='en'):
         if local_text:
             return _cache_and_return(_clean_json_string(local_text), "local_qwen_summary", "qwen2.5-3b-instruct-q4_k_m")
 
+    if local_only:
+        from utils.privacy_helper import build_deterministic_local_summary
+        det = build_deterministic_local_summary(report_text, BIOMARKERS_KB, language=language)
+        return _cache_and_return(json.dumps(det, ensure_ascii=False), "local_deterministic", "biomarkers-kb")
+
     return "Error: All models failed."
 
 
@@ -741,7 +814,7 @@ def _safe_extract_json(raw_text: str) -> dict:
     return {}
 
 
-def translate_summary_payload(summary_data: dict, target_language: str) -> dict:
+def translate_summary_payload(summary_data: dict, target_language: str, local_only: bool = False) -> dict:
     """
     Translate an already-analyzed summary_data dict into target_language ('en' or 'hi')
     while preserving numeric values, statuses, and PDF verification metadata.
@@ -774,33 +847,34 @@ def translate_summary_payload(summary_data: dict, target_language: str) -> dict:
     )
 
     translated = {}
-    text, _ = _generate_with_gemini(trans_prompt, max_tokens=2800)
-    if text:
-        translated = _safe_extract_json(text)
+    if not local_only:
+        text, _ = _generate_with_gemini(trans_prompt, max_tokens=2800)
+        if text:
+            translated = _safe_extract_json(text)
 
-    if not translated and client:
-        for model in SUMMARY_MODELS:
-            if not is_model_available(model):
-                continue
-            try:
-                allowed, _ = acquire_api_slot("openrouter")
-                if not allowed:
-                    break
-                resp = client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": trans_prompt}],
-                    timeout=8,
-                )
-                ans = _extract_text_from_response(resp)
-                if ans:
-                    cand = _safe_extract_json(ans)
-                    if cand:
-                        record_model_success(model)
-                        translated = cand
+        if not translated and client:
+            for model in SUMMARY_MODELS:
+                if not is_model_available(model):
+                    continue
+                try:
+                    allowed, _ = acquire_api_slot("openrouter")
+                    if not allowed:
                         break
-            except Exception:
-                record_model_failure(model)
-                continue
+                    resp = client.chat.completions.create(
+                        model=model,
+                        messages=[{"role": "user", "content": trans_prompt}],
+                        timeout=8,
+                    )
+                    ans = _extract_text_from_response(resp)
+                    if ans:
+                        cand = _safe_extract_json(ans)
+                        if cand:
+                            record_model_success(model)
+                            translated = cand
+                            break
+                except Exception:
+                    record_model_failure(model)
+                    continue
 
     if not translated:
         local_text, _ = _generate_with_local_qwen(
@@ -848,6 +922,7 @@ def translate_summary_payload(summary_data: dict, target_language: str) -> dict:
         **summary_data,
         "narrative_summary": translated.get("narrative_summary") or summary_data.get("narrative_summary", ""),
         "clinical_metrics": updated_metrics,
+        "critical_triage": build_critical_triage(updated_metrics, summary_data, language=lang),
         **({"imaging_findings": updated_imaging} if updated_imaging else {}),
         "urgent_action": translated.get("urgent_action") or summary_data.get("urgent_action"),
         "aiInsight": translated.get("aiInsight") or (default_insight if is_hi and orig_insight == "Report analysis complete." else orig_insight),
@@ -934,6 +1009,7 @@ def answer_followup_question(
     raw_text="",
     summary_data=None,
     return_evidence: bool = False,
+    local_only: bool = False,
 ):
     """
     Resilient multi-layered Q&A system with page-aware chunked retrieval,
@@ -980,8 +1056,8 @@ def answer_followup_question(
     system_prompt = "\n\n".join(system_parts)
 
     clean_raw = (raw_text or "").strip()
-    has_valid_raw_text = len(clean_raw) > 50 and not clean_raw.startswith("Error:")
-    prefer_pageindex = bool(pi_doc_id) and (
+    has_valid_raw_text = len(clean_raw) > 15 and not clean_raw.startswith("Error:")
+    prefer_pageindex = (not local_only) and bool(pi_doc_id) and (
         not has_valid_raw_text
         or Config.RAG_PRIMARY_MODE == "pageindex"
         or len(clean_raw) > MAX_INPUT_CHARS
@@ -1001,7 +1077,7 @@ def answer_followup_question(
     # --- LEVEL 1: Page-Aware Chunked Raw-Text RAG (Gemini -> Local Qwen -> OpenRouter) ---
     if has_valid_raw_text:
         try:
-            logger.info(f"Attempting chunked raw-text Q&A for {report_id}")
+            logger.info(f"Attempting chunked raw-text Q&A for {report_id} (local_only={local_only})")
             cloud_context, cloud_sources = retrieve_relevant_chunks_with_sources(
                 clean_raw, question, kb_data=kb_data, max_chars=MAX_INPUT_CHARS
             )
@@ -1027,54 +1103,55 @@ def answer_followup_question(
             local_context_prompt = f"REPORT CONTEXT FROM PDF:\n{local_context}\n\nQUESTION FROM PATIENT: {question}{lang_tail}"
             full_p = f"{system_prompt}\n\n{context_prompt}"
 
-            # 1a. Gemini Direct (fastest cloud path ~1s)
-            text, err = _generate_with_gemini(full_p, max_tokens=250)
-            if text:
-                logger.info("Fast Q&A Success (Gemini).")
-                try:
-                    from utils.session_store import cache_response
-                    cache_response(report_id, question, language, text,
-                                   api_source="gemini_direct", model_used="gemini-2.0-flash",
-                                   cache_type="qa", evidence=cloud_ev)
-                except Exception:
-                    pass
-                return _pack(text, cloud_ev)
-
-            # 1b. Fast Cloud Failover to OpenRouter BEFORE slow CPU Local Qwen
-            if client:
-                for model in FOLLOW_UP_MODELS:
-                    if not is_model_available(model):
-                        continue
+            if not local_only:
+                # 1a. Gemini Direct (fastest cloud path ~1s)
+                text, err = _generate_with_gemini(full_p, max_tokens=250)
+                if text:
+                    logger.info("Fast Q&A Success (Gemini).")
                     try:
-                        allowed, retry_after = acquire_api_slot("openrouter")
-                        if not allowed:
-                            logger.warning(f"OpenRouter rate limit reached; retry after {retry_after}s.")
-                            break
-                        API_USAGE["openrouter_calls"] += 1
-                        resp = client.chat.completions.create(
-                            model=model,
-                            messages=[{"role": "user", "content": full_p}],
-                            timeout=7,
-                        )
-                        ans = _extract_text_from_response(resp)
-                        if ans:
-                            logger.info(f"Fast Q&A Success (OpenRouter - {model}).")
-                            record_model_success(model)
-                            try:
-                                from utils.session_store import cache_response
-                                cache_response(report_id, question, language, ans,
-                                               api_source="openrouter", model_used=model,
-                                               cache_type="qa", evidence=cloud_ev)
-                            except Exception:
-                                pass
-                            return _pack(ans, cloud_ev)
-                    except TimeoutError:
-                        record_model_failure(model)
-                        continue
-                    except Exception as e:
-                        logger.error(f"OpenRouter error: {e}")
-                        record_model_failure(model)
-                        continue
+                        from utils.session_store import cache_response
+                        cache_response(report_id, question, language, text,
+                                       api_source="gemini_direct", model_used="gemini-2.0-flash",
+                                       cache_type="qa", evidence=cloud_ev)
+                    except Exception:
+                        pass
+                    return _pack(text, cloud_ev)
+
+                # 1b. Fast Cloud Failover to OpenRouter BEFORE slow CPU Local Qwen
+                if client:
+                    for model in FOLLOW_UP_MODELS:
+                        if not is_model_available(model):
+                            continue
+                        try:
+                            allowed, retry_after = acquire_api_slot("openrouter")
+                            if not allowed:
+                                logger.warning(f"OpenRouter rate limit reached; retry after {retry_after}s.")
+                                break
+                            API_USAGE["openrouter_calls"] += 1
+                            resp = client.chat.completions.create(
+                                model=model,
+                                messages=[{"role": "user", "content": full_p}],
+                                timeout=7,
+                            )
+                            ans = _extract_text_from_response(resp)
+                            if ans:
+                                logger.info(f"Fast Q&A Success (OpenRouter - {model}).")
+                                record_model_success(model)
+                                try:
+                                    from utils.session_store import cache_response
+                                    cache_response(report_id, question, language, ans,
+                                                   api_source="openrouter", model_used=model,
+                                                   cache_type="qa", evidence=cloud_ev)
+                                except Exception:
+                                    pass
+                                return _pack(ans, cloud_ev)
+                        except TimeoutError:
+                            record_model_failure(model)
+                            continue
+                        except Exception as e:
+                            logger.error(f"OpenRouter error: {e}")
+                            record_model_failure(model)
+                            continue
 
             # 1c. Offline Local Fallback: Qwen2.5-3B GGUF
             local_text, local_err = _generate_with_local_qwen(system_prompt, local_context_prompt, max_tokens=160)
@@ -1088,11 +1165,39 @@ def answer_followup_question(
                 except Exception:
                     pass
                 return _pack(local_text, local_ev)
+
+            if local_only:
+                q_lower = question.lower()
+                matched_metrics = [
+                    m for m in (summary_data or {}).get("clinical_metrics", [])
+                    if str(m.get("label", "")).lower() in q_lower
+                    or any(tok in q_lower for tok in str(m.get("label", "")).lower().split() if len(tok) > 2)
+                ]
+                if not matched_metrics:
+                    matched_metrics = [
+                        m for m in (summary_data or {}).get("clinical_metrics", [])
+                        if str(m.get("status", "")).lower() in ("red", "yellow", "orange")
+                    ][:2] or (summary_data or {}).get("clinical_metrics", [])[:2]
+                if matched_metrics:
+                    bits = [f"{m.get('label')}: {m.get('value_badge')} ({m.get('description', '')})" for m in matched_metrics[:2]]
+                    det_ans = (
+                        ("स्थानीय रिपोर्ट के आधार पर: " if language == "hi" else "Based on your local report: ")
+                        + " ".join(bits)
+                    )
+                    return _pack(det_ans, local_ev)
+                if local_sources:
+                    first_src = local_sources[0]
+                    det_ans = (
+                        f"पेज {first_src.get('page', 1)} पर मिला विवरण: {first_src.get('snippet', '')}"
+                        if language == "hi"
+                        else f"From Page {first_src.get('page', 1)} of your report: {first_src.get('snippet', '')}"
+                    )
+                    return _pack(det_ans, local_ev)
         except Exception as e:
             logger.error(f"Fast direct Q&A failure: {e}")
 
     # --- LEVEL 2: PageIndex Cloud RAG Fallback ---
-    if pi_doc_id and not prefer_pageindex:
+    if (not local_only) and pi_doc_id and not prefer_pageindex:
         pi_ev = {
             "source_type": "pageindex",
             "sources": [],
@@ -1111,17 +1216,18 @@ def answer_followup_question(
     }
     prompt = f"[CRITICAL: No specific report context available. Answer as a general medical assistant.]\n{system_prompt}\n\nQuestion: {question}"
     
-    text, err = _generate_with_gemini(prompt)
-    if text:
-        if not has_valid_raw_text and not pi_doc_id:
-            try:
-                from utils.session_store import cache_response
-                cache_response(report_id, question, language, text,
-                               api_source="gemini_fallback", model_used="gemini-general",
-                               cache_type="qa", evidence=gen_ev)
-            except Exception:
-                pass
-        return _pack(text, gen_ev)
+    if not local_only:
+        text, err = _generate_with_gemini(prompt)
+        if text:
+            if not has_valid_raw_text and not pi_doc_id:
+                try:
+                    from utils.session_store import cache_response
+                    cache_response(report_id, question, language, text,
+                                   api_source="gemini_fallback", model_used="gemini-general",
+                                   cache_type="qa", evidence=gen_ev)
+                except Exception:
+                    pass
+            return _pack(text, gen_ev)
 
     # Hybrid Local Fallback: Qwen2.5-3B GGUF for general knowledge
     local_text, _ = _generate_with_local_qwen(system_prompt, f"Question: {question}", max_tokens=250)

@@ -2,7 +2,12 @@
 __pycache__
 *.pyc
 .env
+.env.*
 .session_store.db
 uploads/
 .git
 .gitignore
+.pytest_cache
+frontend/node_modules
+frontend/dist
+*.gguf

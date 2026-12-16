@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Clock, FileText, FolderOpen, Trash2, X } from 'lucide-react';
-import { deleteReport, getUserHistory } from '../api/medilo';
-import type { AuthUser, HistoryItem, Language } from '../types/medilo';
+import { Clock, FileText, FolderOpen, Lock, Trash2, TrendingUp, X } from 'lucide-react';
+import { deleteReport, getUserHistory, getUserTrends } from '../api/medilo';
+import type { AuthUser, BiomarkerTrendSeries, HistoryItem, Language } from '../types/medilo';
+import { TrendsPanel } from './TrendsPanel';
 
 interface HistorySheetProps {
   open: boolean;
@@ -21,6 +22,11 @@ export function HistorySheet({
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'reports' | 'trends'>('reports');
+  const [trendSeries, setTrendSeries] = useState<BiomarkerTrendSeries[]>([]);
+  const [trendReportCount, setTrendReportCount] = useState(0);
+  const [trendsLoading, setTrendsLoading] = useState(false);
+  const [trendsError, setTrendsError] = useState<string | null>(null);
   const isHi = language === 'hi';
 
   useEffect(() => {
@@ -38,7 +44,23 @@ export function HistorySheet({
         if (active) setLoading(false);
       }
     };
+    const loadTrends = async () => {
+      setTrendsLoading(true);
+      setTrendsError(null);
+      try {
+        const res = await getUserTrends();
+        if (active) {
+          setTrendSeries(res.series || []);
+          setTrendReportCount(res.reportCount || 0);
+        }
+      } catch (err) {
+        if (active) setTrendsError(err instanceof Error ? err.message : 'Unable to load trends.');
+      } finally {
+        if (active) setTrendsLoading(false);
+      }
+    };
     void loadHistory();
+    void loadTrends();
     return () => {
       active = false;
     };
@@ -84,49 +106,98 @@ export function HistorySheet({
           </button>
         </div>
 
+        <div className="flex items-center gap-2 border-b border-[#d0d5dd] bg-[#f8f9fb] px-6 py-2.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('reports')}
+            className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors ${
+              activeTab === 'reports'
+                ? 'bg-[#1f2de6] text-white shadow-sm'
+                : 'border border-[#d0d5dd] bg-white text-[#5d6470] hover:text-[#0b0c0e]'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" />
+            {isHi ? `रिपोर्ट (${items.length})` : `Saved Reports (${items.length})`}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('trends')}
+            className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors ${
+              activeTab === 'trends'
+                ? 'bg-[#1f2de6] text-white shadow-sm'
+                : 'border border-[#d0d5dd] bg-white text-[#5d6470] hover:text-[#0b0c0e]'
+            }`}
+          >
+            <TrendingUp className="h-3.5 w-3.5" />
+            {isHi ? 'स्वास्थ्य ट्रेंड' : 'Health Trends'}
+          </button>
+        </div>
+
         <div className="flex-1 space-y-3 overflow-y-auto p-5">
-          {loading && (
-            <p className="py-10 text-center text-sm font-medium text-[#5d6470]">
-              {isHi ? 'इतिहास लोड हो रहा है...' : 'Loading your history...'}
-            </p>
-          )}
+          {activeTab === 'trends' ? (
+            <TrendsPanel
+              series={trendSeries}
+              reportCount={trendReportCount}
+              loading={trendsLoading}
+              error={trendsError}
+              language={language}
+              onOpenReport={(rid) => {
+                onOpenReport(rid);
+                onClose();
+              }}
+            />
+          ) : (
+            <>
+              {loading && (
+                <p className="py-10 text-center text-sm font-medium text-[#5d6470]">
+                  {isHi ? 'इतिहास लोड हो रहा है...' : 'Loading your history...'}
+                </p>
+              )}
 
-          {error && (
-            <div className="rounded-xl border border-[#dc2626]/30 bg-[#fef2f2] p-3 text-xs font-semibold text-[#991b1b]">
-              {error}
-            </div>
-          )}
-
-          {!loading && items.length === 0 && (
-            <div className="observatory-card rounded-2xl bg-white p-8 text-center">
-              <FileText className="mx-auto h-8 w-8 text-[#1f2de6]/60" />
-              <p className="mt-3 font-display text-base font-semibold text-[#0b0c0e]">
-                {isHi ? 'अभी कोई रिपोर्ट नहीं है' : 'No saved reports yet'}
-              </p>
-              <p className="mt-1 text-xs text-[#5d6470]">
-                {isHi
-                  ? 'जब आप कोई PDF जांचेंगे, तो वह यहाँ आपकी शीट में जुड़ जाएगी।'
-                  : 'Analyze any lab PDF or sample report to see it listed here.'}
-              </p>
-            </div>
-          )}
-
-          {items.map((item) => (
-            <div
-              key={item.reportId}
-              className="observatory-card space-y-3 rounded-2xl bg-white p-4"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="truncate font-display text-base font-semibold text-[#0b0c0e]">
-                    {item.patientName}
-                  </p>
-                  <p className="truncate text-xs text-[#5d6470]">{item.filename}</p>
+              {error && (
+                <div className="rounded-xl border border-[#dc2626]/30 bg-[#fef2f2] p-3 text-xs font-semibold text-[#991b1b]">
+                  {error}
                 </div>
-                <span className="shrink-0 rounded-full border border-[#d0d5dd] bg-[#eef0f3] px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase text-[#3e434d]">
-                  {item.language}
-                </span>
-              </div>
+              )}
+
+              {!loading && items.length === 0 && (
+                <div className="observatory-card rounded-2xl bg-white p-8 text-center">
+                  <FileText className="mx-auto h-8 w-8 text-[#1f2de6]/60" />
+                  <p className="mt-3 font-display text-base font-semibold text-[#0b0c0e]">
+                    {isHi ? 'अभी कोई रिपोर्ट नहीं है' : 'No saved reports yet'}
+                  </p>
+                  <p className="mt-1 text-xs text-[#5d6470]">
+                    {isHi
+                      ? 'जब आप कोई PDF जांचेंगे, तो वह यहाँ आपकी शीट में जुड़ जाएगी।'
+                      : 'Analyze any lab PDF or sample report to see it listed here.'}
+                  </p>
+                </div>
+              )}
+
+              {items.map((item) => (
+                <div
+                  key={item.reportId}
+                  className="observatory-card space-y-3 rounded-2xl bg-white p-4"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate font-display text-base font-semibold text-[#0b0c0e]">
+                        {item.patientName}
+                      </p>
+                      <p className="truncate text-xs text-[#5d6470]">{item.filename}</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {item.privacyMode && item.privacyMode !== 'standard' && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[#1f2de6]/25 bg-[#eef2ff] px-2 py-0.5 text-[10px] font-bold text-[#1f2de6]">
+                          <Lock className="h-2.5 w-2.5" />
+                          {item.privacyMode === 'local_only' ? 'LOCAL' : 'PII'}
+                        </span>
+                      )}
+                      <span className="rounded-full border border-[#d0d5dd] bg-[#eef0f3] px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase text-[#3e434d]">
+                        {item.language}
+                      </span>
+                    </div>
+                  </div>
 
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
                 {item.urgentCount > 0 && (
@@ -160,17 +231,19 @@ export function HistorySheet({
                   <FolderOpen className="h-3.5 w-3.5" />
                   {isHi ? 'रिपोर्ट खोलें' : 'Open Report'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleDelete(item.reportId)}
-                  aria-label="Delete saved report"
-                  className="inline-flex items-center justify-center rounded-xl border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs font-semibold text-[#dc2626] hover:bg-[#fee2e2]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDelete(item.reportId)}
+                    aria-label="Delete saved report"
+                    className="inline-flex items-center justify-center rounded-xl border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs font-semibold text-[#dc2626] hover:bg-[#fee2e2]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+              ))}
+            </>
+          )}
         </div>
       </div>
     </div>

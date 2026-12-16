@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: medilo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: MEDILO_DB_PATH
+        value: /tmp/medilo.db
+      - key: MEDILO_UPLOAD_DIR
+        value: /tmp/medilo_uploads
+      - key: RAG_PRIMARY_MODE
+        value: hybrid
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: MURF_API_KEY
+        sync: false
+      - key: PAGEINDEX_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
