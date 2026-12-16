@@ -5,6 +5,12 @@
 <h3>🩺 Turn confusing medical lab PDFs into calm, plain-language health stories — with natural voice guidance in English &amp; Hindi.</h3>
 
 <p>
+  <a href="https://medilo-d4ez.onrender.com/" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/Live_Demo-medilo--d4ez.onrender.com-1F2DE6?style=for-the-badge&logo=render&logoColor=white" alt="Live Demo on Render" />
+  </a>
+</p>
+
+<p>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React 19" />
@@ -22,6 +28,7 @@
 </p>
 
 <p>
+  <a href="https://medilo-d4ez.onrender.com/" target="_blank" rel="noopener noreferrer"><strong>🚀 Live App</strong></a> •
   <a href="#-what-is-medilo-in-plain-english">What is Medilo?</a> •
   <a href="#-key-features">Features</a> •
   <a href="#-how-it-works-diagrams">Diagrams</a> •
