@@ -728,7 +728,12 @@ def process_report_async(
             REPORT_CONTEXTS[report_id]["status"] = "Analyzing biomarkers..."
             summary_raw = simplify_medical_report(raw_text, language=language, local_only=local_only)
             summary_data = _safe_parse_summary_json(summary_raw)
-            summary_data = normalize_summary_payload(summary_data, raw_text, language=language)
+            summary_data = normalize_summary_payload(
+                summary_data,
+                raw_text,
+                language=language,
+                redact_pii=redact_pii,
+            )
 
         pi_doc_id = REPORT_CONTEXTS[report_id].get("pi_doc_id")
         owner_id = REPORT_CONTEXTS[report_id].get("user_id")

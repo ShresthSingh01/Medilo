@@ -25,11 +25,12 @@ if (-not (Test-Path ".env") -and (Test-Path ".env.example")) {
 }
 
 if (-not (Test-Path "frontend\dist\index.html")) {
-    if (Get-Command npm -ErrorAction SilentlyContinue) {
+    $NpmCmd = if (Get-Command npm.cmd -ErrorAction SilentlyContinue) { "npm.cmd" } elseif (Get-Command npm -ErrorAction SilentlyContinue) { "npm" } else { $null }
+    if ($NpmCmd) {
         Write-Host "[3/3] Building React frontend..."
         Push-Location frontend
-        npm install
-        npm run build
+        & $NpmCmd install
+        & $NpmCmd run build
         Pop-Location
     } else {
         Write-Host "[WARN] Node/npm not found and frontend\dist\index.html is missing." -ForegroundColor Yellow
